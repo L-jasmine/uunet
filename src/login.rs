@@ -177,7 +177,12 @@ impl Widget for LoginWidget {
             .alignment(ratatui_kit::ratatui::layout::Alignment::Center)
             .render(chunks[1], buf);
         if let Some((width, modules)) = &self.qr {
-            draw_qr(buf, chunks[2], *width, modules);
+            // 二维码水平居中:模块数即列数,余量平分到左右两侧。
+            let qr_area = chunks[2];
+            let qr_cols = (*width as u16).min(qr_area.width);
+            let offset_x = (qr_area.width - qr_cols) / 2;
+            let qr_rect = Rect::new(qr_area.x + offset_x, qr_area.y, qr_cols, qr_area.height);
+            draw_qr(buf, qr_rect, *width, modules);
         }
         let hint = if crate::backend::mock_mode() {
             "mock 模式:二维码会自动走完 扫码 → 确认 → 登录成功"
