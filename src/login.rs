@@ -19,30 +19,25 @@ pub struct LoginProps {
     /// Parent's page state; login success writes `Page::PortMap` into it.
     /// `Option` mirrors the framework's own props (handles have no Default).
     pub page: Option<State<Page>>,
+    /// 启动时验证缓存登录态的结论(App 传入):为什么不能直接恢复。
+    pub note: Option<Option<String>>,
 }
 
 #[component]
 pub fn Login(props: &mut LoginProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let mut page = props.page.clone().expect("Login 组件需要 page 属性");
     let mut session = hooks.use_state(|| None::<backend::QrLoginSession>);
-    let mut status = hooks.use_state(|| "正在生成登录二维码…".to_string());
+    let initial_status = props
+        .note
+        .clone()
+        .flatten()
+        .unwrap_or_else(|| "正在生成登录二维码…".to_string());
+    let mut status = hooks.use_state(move || initial_status.clone());
 
-    // 先尝试恢复保存的登录态(token 文件),失败才走扫码;之后创建
-    // 二维码并轮询,过期/被取消时自动重新生成。
+    // 缓存登录态已在启动时验证过(App 的 Restore 页),这里只负责
+    // 生成二维码并轮询,过期/被取消时自动重新生成。
     hooks.use_future(async move {
         loop {
-            match backend::restore_saved_session().await {
-                backend::RestoreOutcome::Restored => {
-                    status.set("已从保存的登录态恢复".green().to_string());
-                    page.set(Page::Devices);
-                    return;
-                }
-                backend::RestoreOutcome::NoSession
-                | backend::RestoreOutcome::InvalidCredentials => {}
-                backend::RestoreOutcome::Failed(message) => {
-                    status.set(format!("无法验证保存的登录态({message}),请重新扫码"));
-                }
-            }
             match backend::create_qr_login().await {
                 Ok(new_session) => {
                     session.set(Some(new_session));
