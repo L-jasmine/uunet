@@ -216,7 +216,7 @@ pub async fn ensure_registered() -> Result<nrd::Identity> {
         let client = nrd::NrdClient::new(identity.client_identity())?;
         let body = init_body(&identity);
         let data: nrd::DeviceInitData = client
-            .post(
+            .post_retrying(
                 nrd::DEVICE_INIT_PATH,
                 Scope::Platform,
                 &body,

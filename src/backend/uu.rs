@@ -46,7 +46,7 @@ pub async fn create_qr_login() -> Result<QrLoginSession> {
     let identity = identity::ensure_registered().await?;
     let client = nrd::NrdClient::new(identity)?;
     let qr: nrd::LoginQrCode = client
-        .post(
+        .post_retrying(
             nrd::LOGIN_QR_GENERATE_PATH,
             Scope::AccountDevice,
             &serde_json::json!({}),
@@ -77,7 +77,7 @@ pub async fn query_qr_login(key: &str) -> Result<QrStatus> {
         .ok_or_else(|| anyhow!("二维码会话不存在"))?;
     let client = nrd::NrdClient::new(identity)?;
     let data: nrd::QrStatusData = client
-        .post(
+        .post_retrying(
             nrd::LOGIN_QR_STATUS_PATH,
             Scope::AccountDevice,
             &nrd::QrStatusBody {
@@ -102,7 +102,7 @@ pub async fn query_qr_login(key: &str) -> Result<QrStatus> {
         nrd::QR_CONFIRMED => {
             // 手机端确认后换取正式登录态,并立刻落盘供下次启动恢复。
             let login: nrd::LoginResponse = client
-                .post(
+                .post_retrying(
                     nrd::LOGIN_BY_QR_PATH,
                     Scope::Device,
                     &nrd::LoginByQrBody {

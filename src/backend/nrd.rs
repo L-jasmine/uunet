@@ -16,6 +16,12 @@ const SIGNING_KEY: &[u8] = b"alWiSzXZTLu3WfFnw13uBru3";
 const PACKAGE_NAME: &str = "com.netease.uuremote";
 const CHANNEL: &str = "gwqd";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// TCP 建连上限。部分网络环境(宿主 VPN/防火墙/运营商 NAT)会丢每个
+/// TCP 流的头几个 SYN,建连靠重传,实测可达 15s 以上。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// 登录路径请求的传输层自动重试次数(建连慢的网络上首次尝试常超时)。
+const TRANSPORT_RETRIES: u32 = 3;
+const RETRY_DELAY: Duration = Duration::from_secs(1);
 
 pub const DEVICE_INIT_PATH: &str = "/api/v1/device/windows/init";
 pub const LOGIN_QR_GENERATE_PATH: &str = "/api/v1/qrcode/gen/login";
@@ -133,7 +139,7 @@ impl NrdClient {
             .https_only(true)
             .http1_only()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
+            .connect_timeout(CONNECT_TIMEOUT)
             .gzip(true)
             .user_agent(concat!("uunet/", env!("CARGO_PKG_VERSION")))
             .build()
@@ -164,6 +170,37 @@ impl NrdClient {
             .map_err(|e| CallError::Transport(anyhow::anyhow!("请求体 JSON 编码失败: {e}")))?;
         self.send(reqwest::Method::POST, path, scope, body, timeout)
             .await
+    }
+
+    /// `post` 的登录路径版本:传输层失败(建连超时、连接被重置等)自动
+    /// 重试至多 `TRANSPORT_RETRIES` 次;业务错误是服务端的明确答复,
+    /// 原样返回,不重试。
+    pub async fn post_retrying<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        scope: Scope,
+        body: &impl Serialize,
+        timeout: Duration,
+    ) -> CallResult<T> {
+        for attempt in 0..=TRANSPORT_RETRIES {
+            match self.post(path, scope, body, timeout).await {
+                Ok(value) => return Ok(value),
+                Err(CallError::Business(e)) => return Err(CallError::Business(e)),
+                Err(error) => {
+                    if attempt == TRANSPORT_RETRIES {
+                        return Err(error);
+                    }
+                    tracing::warn!(
+                        "NRD {path} 传输失败:{error};{}s 后第 {}/{} 次重试",
+                        RETRY_DELAY.as_secs(),
+                        attempt + 1,
+                        TRANSPORT_RETRIES
+                    );
+                    tokio::time::sleep(RETRY_DELAY).await;
+                }
+            }
+        }
+        unreachable!("重试循环必然在最后一次尝试后返回")
     }
 
     pub async fn get<T: DeserializeOwned>(&self, path: &str, scope: Scope) -> CallResult<T> {
