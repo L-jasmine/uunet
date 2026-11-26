@@ -34,7 +34,7 @@ pub const CONTROLLING_HEADER: &str = "X-NRD-CONTROLLING";
 const STREAMER_VERSION_HEADER: &str = "streamer_version";
 const STREAMER_FLAG_HEADER: &str = "streamer_flag";
 /// omarchyuu `protocol::official_version::SDK`.
-const STREAMER_VERSION: &str = "V4.7.3";
+const STREAMER_VERSION: &str = "V4.14.2";
 const STREAMER_FLAG: &str = r#"{"sdp_flags":{"gzip_sdp":true}}"#;
 const ROOM_INFO_ACK_ID: u64 = 1;
 const CONTROL_ACK_ID: u64 = 2;
