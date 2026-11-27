@@ -68,6 +68,22 @@ pub(crate) fn validate_rule(rule: &Rule) -> Result<(), String> {
 
 // ---- 会话状态(供 TUI 轮询) ----
 
+/// 断线自动重连:最多重连次数与间隔。
+const MAX_RECONNECTS: usize = 3;
+const RECONNECT_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// 重试无意义的错误:需要用户介入(重新扫码/人工接管)而非网络抖动。
+#[derive(Debug)]
+struct NonRetryable(anyhow::Error);
+
+impl std::fmt::Display for NonRetryable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for NonRetryable {}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MappingStatus {
     pub state: String,
@@ -115,25 +131,41 @@ pub fn connect(device_id: &str) -> Result<()> {
     drop(cancels);
     let device = device_id.to_string();
     tokio::spawn(async move {
-        set_status(
-            &device,
-            MappingStatus {
-                state: "连接中".into(),
-                ..Default::default()
-            },
-        );
-        let outcome = run_session(&device, cancel.clone()).await;
-        crate::controller::drop_cancel(&device);
-        match outcome {
-            Ok(()) => set_status(
+        let mut attempt = 0usize;
+        loop {
+            let state = if attempt == 0 {
+                "连接中".to_string()
+            } else {
+                format!("重连中({attempt}/{MAX_RECONNECTS})")
+            };
+            set_status(
                 &device,
                 MappingStatus {
-                    state: "已断开".into(),
+                    state,
                     ..Default::default()
                 },
-            ),
-            Err(error) => {
-                tracing::error!("主控映射会话失败(target={device}):{error:#}");
+            );
+            let outcome = run_session(&device, cancel.clone()).await;
+
+            // 用户主动断开,或会话无错结束:不重试。
+            if cancel.is_cancelled() || outcome.is_ok() {
+                crate::controller::drop_cancel(&device);
+                set_status(
+                    &device,
+                    MappingStatus {
+                        state: "已断开".into(),
+                        ..Default::default()
+                    },
+                );
+                break;
+            }
+            let error = match outcome {
+                Err(error) => error,
+                Ok(()) => unreachable!("上方已处理 Ok"),
+            };
+            // 需要用户介入(重新扫码/人工接管):重试无意义。
+            if error.downcast_ref::<NonRetryable>().is_some() {
+                crate::controller::drop_cancel(&device);
                 set_status(
                     &device,
                     MappingStatus {
@@ -142,6 +174,48 @@ pub fn connect(device_id: &str) -> Result<()> {
                         rules_listening: 0,
                     },
                 );
+                break;
+            }
+            attempt += 1;
+            if attempt > MAX_RECONNECTS {
+                tracing::error!(
+                    "主控映射会话失败(target={device},已重连 {} 次):{error:#}",
+                    MAX_RECONNECTS
+                );
+                crate::controller::drop_cancel(&device);
+                set_status(
+                    &device,
+                    MappingStatus {
+                        state: "失败".into(),
+                        error: Some(format!("{error:#}")),
+                        rules_listening: 0,
+                    },
+                );
+                break;
+            }
+            let first_line = format!("{error:#}")
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            tracing::warn!(
+                "主控映射会话中断(target={device}),{RECONNECT_DELAY:?} 后第 {attempt}/{MAX_RECONNECTS} 次重连:{error:#}"
+            );
+            set_status(
+                &device,
+                MappingStatus {
+                    state: format!("重连中({attempt}/{MAX_RECONNECTS})"),
+                    error: Some(first_line),
+                    rules_listening: 0,
+                },
+            );
+            tokio::select! {
+                _ = tokio::time::sleep(RECONNECT_DELAY) => {}
+                _ = cancel.cancelled() => {
+                    crate::controller::drop_cancel(&device);
+                    set_status(&device, MappingStatus { state: "已断开".into(), ..Default::default() });
+                    break;
+                }
             }
         }
     });
@@ -166,7 +240,15 @@ pub(crate) fn is_running(device_id: &str) -> bool {
 // ---- 会话主体 ----
 
 async fn run_session(device_id: &str, cancel: CancellationToken) -> Result<()> {
-    let stored = session::load()?.ok_or_else(|| anyhow!("未登录:没有已保存的会话"))?;
+    let stored = match session::load() {
+        Ok(Some(stored)) => stored,
+        Ok(None) => {
+            return Err(anyhow::Error::new(NonRetryable(anyhow!(
+                "未登录:没有已保存的会话"
+            ))));
+        }
+        Err(error) => return Err(anyhow::Error::new(NonRetryable(error))),
+    };
     // 设备号已随 ensure_registered 落库;本函数暂不直接使用,保留备查。
     #[allow(unused_variables)]
     let my_device_id = identity::ensure_registered().await?.device_id;
@@ -176,11 +258,16 @@ async fn run_session(device_id: &str, cancel: CancellationToken) -> Result<()> {
     let room = match client.join_device(device_id, false).await {
         Ok(room) => room,
         Err(CallError::Business(ref business)) if business.code == 1136 => {
-            return Err(anyhow!("目标设备正被其他主控占用,需要接管(暂未实现)"));
+            return Err(anyhow::Error::new(NonRetryable(anyhow!(
+                "目标设备正被其他主控占用,需要接管(暂未实现)"
+            ))));
         }
         Err(CallError::Business(ref business)) if HostClient_invalid(business.code) => {
             session::clear();
-            return Err(anyhow!("登录态已失效({}),请重新扫码", business.code));
+            return Err(anyhow::Error::new(NonRetryable(anyhow!(
+                "登录态已失效({}),请重新扫码",
+                business.code
+            ))));
         }
         Err(error) => return Err(anyhow!("{error}")),
     };
