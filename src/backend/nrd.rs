@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const BASE_URL: &str = "https://api.nrd.nie.163.com";
 /// 当前官方客户端版本基线(omarchyuu protocol::official_version::CLIENT)。
-pub(crate) const CLIENT_VERSION: &str = "4.48.1.5606";
+pub(crate) const CLIENT_VERSION: &str = "4.48.4.6020";
 const SIGNING_KEY: &[u8] = b"alWiSzXZTLu3WfFnw13uBru3";
 const PACKAGE_NAME: &str = "com.netease.uuremote";
 const CHANNEL: &str = "gwqd";
