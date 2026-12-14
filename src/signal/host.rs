@@ -18,14 +18,21 @@ use std::collections::VecDeque;
 
 pub(crate) enum Event {
     Candidate(webrtc::ice_transport::ice_candidate::RTCIceCandidateInit),
+    /// candidates 通道已关闭(Peer 已 drop):会话死亡,调用方应立即结束。
+    /// 若把它当 Poll 处理,next() 会成为立即就绪的分支,keep-alive 循环
+    /// 将全速空转(socket 死后 next_packet 永远挂起,唯一的 break 不可达)。
+    Closed,
     Poll,
 }
 
 pub(crate) struct Session {
     client: HostClient,
     peer: Option<Peer>,
-    candidates: tokio::sync::mpsc::UnboundedReceiver<
-        webrtc::ice_transport::ice_candidate::RTCIceCandidateInit,
+    /// Peer 建立时(be-controlled)才绑定的候选通道;None = 尚无 Peer。
+    candidates: Option<
+        tokio::sync::mpsc::UnboundedReceiver<
+            webrtc::ice_transport::ice_candidate::RTCIceCandidateInit,
+        >,
     >,
     client_id: String,
     ice_id: String,
@@ -38,7 +45,7 @@ impl Session {
         Self {
             client,
             peer: None,
-            candidates: tokio::sync::mpsc::unbounded_channel().1,
+            candidates: None,
             client_id: String::new(),
             ice_id: String::new(),
             app_control_id: String::new(),
@@ -52,9 +59,14 @@ impl Session {
             // 首次 poll 触发一次策略检查(peer 不存在时是无害空转)。
             return Event::Poll;
         }
+        let Some(candidates) = self.candidates.as_mut() else {
+            // Peer 尚未建立:无候选可等,走节流 Poll。
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            return Event::Poll;
+        };
         tokio::select! {
-            candidate = async { self.candidates.recv().await } => {
-                candidate.map_or(Event::Poll, Event::Candidate)
+            candidate = candidates.recv() => {
+                candidate.map_or(Event::Closed, Event::Candidate)
             }
             _ = tokio::time::sleep(Duration::from_millis(250)) => Event::Poll,
         }
@@ -76,6 +88,9 @@ impl Session {
                     .send_text(encode_event("soac", &[payload], None)?)
                     .await?;
             }
+            // Closed 在 keep-alive 的 select 分支处理(直接终止会话);
+            // 这里只兜底,不做任何事。
+            Event::Closed => {}
             Event::Poll => {
                 // 策略关闭或对端已死:清理本连接;房间与在线不受影响
                 // (omarchyuu signal/host.rs:137 的同款边界)。
@@ -236,7 +251,7 @@ impl Session {
         self.client_id = client_id;
         self.ice_id = ice_id;
         self.app_control_id = app_control_id;
-        self.candidates = candidates;
+        self.candidates = Some(candidates);
         self.peer = Some(peer);
         self.send_capability(signal).await?;
         Ok(())

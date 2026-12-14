@@ -375,7 +375,8 @@ impl SignalSession {
                             "ice_network_type": 0, "type": "candidate", "candidate": candidate}});
                         self.send_text(encode_event("soac", &[payload], None)?).await?;
                     }
-                    None => {}
+                    // 通道关闭 = Peer 已死;此前 continue 会全速空转烧满一核。
+                    None => break Err(anyhow!("peer candidate channel closed")),
                 },
                 _ = tokio::time::sleep_until(next_key_check), if pending_key_refresh.is_none() => {
                     if self.transport.is_connected() && self.last_reconnect_key_refresh.is_none_or(|last| last.elapsed() > RECONNECT_KEY_MAX_AGE) {
@@ -477,6 +478,10 @@ impl SignalSession {
             loop {
             tokio::select! {
                 host_event = host.next() => {
+                    // 候选通道关闭 = Peer 已死,会话结束(外层 presence 走重建)。
+                    if matches!(host_event, crate::signal::host::Event::Closed) {
+                        break Err(SignalFailure::Peer("peer channel closed".into()).into());
+                    }
                     host.apply(host_event, &mut self).await?;
                 }
                 _ = tokio::time::sleep_until(next_key_check), if pending_key_refresh.is_none() => {
