@@ -50,6 +50,7 @@ fn official_data_channel_init(
 
 pub(crate) struct ControllerPeer {
     core: ConnectionCore,
+    relay_only: AtomicBool,
     cancel: CancellationToken,
     connected: Arc<AtomicBool>,
     handshake_connected: Arc<AtomicBool>,
@@ -184,6 +185,7 @@ impl ControllerPeer {
         let file = by_label("FILE_DATA_CHANNEL");
         let peer = Self {
             core,
+            relay_only: AtomicBool::new(relay),
             cancel: cancel.clone(),
             connected,
             handshake_connected: handshake_connected.clone(),
@@ -197,7 +199,7 @@ impl ControllerPeer {
             attempts,
             cancel.clone(),
         );
-        peer.wire_file(&file, transport, cancel);
+        peer.wire_file(&file, transport, cancel).await;
         construction.disarm();
         Ok((peer, candidates))
     }
@@ -278,7 +280,7 @@ impl ControllerPeer {
         }));
     }
 
-    fn wire_file(
+    async fn wire_file(
         &self,
         file: &Arc<RTCDataChannel>,
         transport: Arc<forward::Transport>,
@@ -286,12 +288,13 @@ impl ControllerPeer {
     ) {
         transport.bind(file);
         let wake_transport = transport.clone();
-        // 注册即生效,返回值无需使用。
-        #[allow(unused_must_use)]
+        file.set_buffered_amount_low_threshold(forward::BUFFER / 2)
+            .await;
         file.on_buffered_amount_low(Box::new(move || {
             wake_transport.wake();
             Box::pin(async {})
-        }));
+        }))
+        .await;
         let message_transport = transport.clone();
         let message_cancel = cancel.clone();
         file.on_message(Box::new(move |message| {
@@ -408,7 +411,9 @@ impl ControllerPeer {
             return None;
         }
         let mut candidate = candidate;
-        if candidate.candidate.is_empty() {
+        if candidate.candidate.is_empty()
+            || (self.relay_only.load(Ordering::Acquire) && !super::is_relay(&candidate.candidate))
+        {
             return None;
         }
         if candidate.sdp_mid.as_ref().is_none_or(String::is_empty) {
@@ -427,6 +432,46 @@ impl ControllerPeer {
         Some(candidate)
     }
 
+    pub(crate) fn ready_for_restart(&self) -> bool {
+        use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
+        use webrtc::peer_connection::signaling_state::RTCSignalingState;
+        self.connected()
+            && !self.ended()
+            && self.core.connection.signaling_state() == RTCSignalingState::Stable
+            && matches!(
+                self.core.connection.ice_connection_state(),
+                RTCIceConnectionState::Connected | RTCIceConnectionState::Completed
+            )
+    }
+
+    pub(crate) async fn restart_offer(
+        &self,
+        servers: Vec<RTCIceServer>,
+        relay: bool,
+    ) -> Result<String> {
+        let policy = if relay {
+            RTCIceTransportPolicy::Relay
+        } else {
+            RTCIceTransportPolicy::All
+        };
+        let previous = self.core.connection.get_configuration().await;
+        self.core.configure_ice(servers, policy).await?;
+        match self.core.offer(true, "audio_0", None).await {
+            Ok(sdp) => {
+                self.relay_only.store(relay, Ordering::Release);
+                Ok(sdp)
+            }
+            Err(error) => {
+                let _ = self.core.connection.set_configuration(previous).await;
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn sctp(&self) -> Arc<webrtc::sctp_transport::RTCSctpTransport> {
+        self.core.connection.sctp()
+    }
+
     pub(crate) fn connected(&self) -> bool {
         self.connected.load(Ordering::Acquire)
     }
@@ -437,6 +482,10 @@ impl ControllerPeer {
 
     pub(crate) fn file_ready(&self) -> bool {
         self.transport.ready()
+    }
+
+    pub(crate) fn dtls(&self) -> Arc<webrtc::dtls_transport::RTCDtlsTransport> {
+        self.core.connection.sctp().transport()
     }
 
     pub(crate) fn transport(&self) -> Arc<forward::Transport> {

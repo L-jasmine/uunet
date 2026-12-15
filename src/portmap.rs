@@ -7,6 +7,7 @@ use crate::app::Page;
 use crate::backend;
 use crate::controller;
 use crate::forward::{Protocol, Rule};
+use crate::network::{Mode, View as NetworkView};
 use ratatui_kit::{
     crossterm::event::{Event, KeyCode, KeyEventKind},
     prelude::*,
@@ -51,6 +52,10 @@ pub fn PortMap(props: &mut PortMapProps, mut hooks: Hooks) -> impl Into<AnyEleme
     let mut confirm_id = hooks.use_state(|| None::<u64>);
     #[allow(unused_mut)]
     let mut session_status = hooks.use_state(|| String::new());
+    let mut network_open = hooks.use_state(|| false);
+    let mut network_index = hooks.use_state(|| 0usize);
+    let mut network_error = hooks.use_state(String::new);
+    let network_view = hooks.use_state(NetworkView::default);
 
     let device_id_for_load = device_id.clone();
     let mut load_rules = rules.clone();
@@ -61,6 +66,7 @@ pub fn PortMap(props: &mut PortMapProps, mut hooks: Hooks) -> impl Into<AnyEleme
     // 会话状态轮询(controller 服务写入,500ms 同节奏)。
     {
         let mut session_status = session_status.clone();
+        let mut view = network_view.clone();
         let device_id_for_status = device_id.clone();
         hooks.use_future(async move {
             loop {
@@ -76,6 +82,12 @@ pub fn PortMap(props: &mut PortMapProps, mut hooks: Hooks) -> impl Into<AnyEleme
                 } else {
                     "未连接".to_string()
                 };
+                view.set(
+                    status
+                        .network
+                        .map(|handle| handle.snapshot())
+                        .unwrap_or_default(),
+                );
                 session_status.set(text);
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
@@ -112,6 +124,28 @@ pub fn PortMap(props: &mut PortMapProps, mut hooks: Hooks) -> impl Into<AnyEleme
                 &mut rules,
                 &mut selected,
             );
+        }
+        if network_open.get() {
+            let index = network_index.get();
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('r') => network_open.set(false),
+                KeyCode::Up => network_index.set(index.saturating_sub(1)),
+                KeyCode::Down => network_index.set((index + 1).min(Mode::ALL.len() - 1)),
+                KeyCode::Enter => {
+                    let mode = Mode::ALL[index];
+                    let result = if controller::is_running(&device_id_for_form) {
+                        match controller::mapping_status(&device_id_for_form).network {
+                            Some(handle) => handle.request(mode),
+                            None => Err(anyhow::anyhow!("连接尚未就绪")),
+                        }
+                    } else {
+                        controller::connect(&device_id_for_form, mode)
+                    };
+                    network_error.set(result.err().map(|e| e.to_string()).unwrap_or_default());
+                }
+                _ => {}
+            }
+            return EventResult::Consumed;
         }
         let count = rules.read().len();
         match key.code {
@@ -157,10 +191,23 @@ pub fn PortMap(props: &mut PortMapProps, mut hooks: Hooks) -> impl Into<AnyEleme
                 }
                 EventResult::Consumed
             }
+            KeyCode::Char('r') => {
+                let preferred = controller::mapping_status(&device_id_for_form)
+                    .network
+                    .map(|h| h.snapshot().preference)
+                    .unwrap_or_else(|| controller::preferred_mode(&device_id_for_form));
+                network_index.set(Mode::ALL.iter().position(|m| *m == preferred).unwrap_or(0));
+                network_error.set(String::new());
+                network_open.set(true);
+                EventResult::Consumed
+            }
             KeyCode::Char('c') => {
                 if controller::is_running(&device_id_for_form) {
                     controller::disconnect(&device_id_for_form);
-                } else if let Err(error) = controller::connect(&device_id_for_form) {
+                } else if let Err(error) = controller::connect(
+                    &device_id_for_form,
+                    controller::preferred_mode(&device_id_for_form),
+                ) {
                     tracing::error!(%error, "启动映射会话失败");
                 }
                 EventResult::Consumed
@@ -208,6 +255,12 @@ pub fn PortMap(props: &mut PortMapProps, mut hooks: Hooks) -> impl Into<AnyEleme
     let form_error_text = form_error.read().clone();
     let show_form = form_open.get();
     let session_text = session_status.read().clone();
+    let show_network = network_open.get();
+    let panel = NetworkWidget {
+        view: network_view.read().clone(),
+        index: network_index.get(),
+        error: network_error.read().clone(),
+    };
     let running = controller::is_running(&device_id);
     let confirm_rule = confirm_id
         .get()
@@ -221,7 +274,7 @@ pub fn PortMap(props: &mut PortMapProps, mut hooks: Hooks) -> impl Into<AnyEleme
     ) {
         // 每段外包 View 指定高度(widget 适配器默认约束是 Percentage(100),
         // 多 child 会被 Layout 平分)。
-        element!(View(height: Constraint::Length(1)) {
+        element!(View(height: Constraint::Length(3)) {
             widget(HeaderWidget {
                 title: header_title,
                 session: session_text,
@@ -229,11 +282,15 @@ pub fn PortMap(props: &mut PortMapProps, mut hooks: Hooks) -> impl Into<AnyEleme
             })
         })
         element!(View(height: Constraint::Min(0)) {
-            widget(RulesWidget {
-                rules: rules_value.clone(),
-                selected: selected_value,
-                header_right: rules_header_right,
-            })
+            if show_network {
+                widget(panel)
+            } else {
+                widget(RulesWidget {
+                    rules: rules_value.clone(),
+                    selected: selected_value,
+                    header_right: rules_header_right,
+                })
+            }
         })
         if show_form {
             element!(View(height: Constraint::Length(FORM_HEIGHT)) {
@@ -271,7 +328,11 @@ pub fn PortMap(props: &mut PortMapProps, mut hooks: Hooks) -> impl Into<AnyEleme
             })
         }
         element!(View(height: Constraint::Length(1)) {
-            widget(HelpWidget)
+            if show_network {
+                widget(Paragraph::new(" ↑/↓ 选择   Enter 建连/切换   Esc 返回".cyan()))
+            } else {
+                widget(HelpWidget)
+            }
         })
     })
 }
@@ -493,11 +554,13 @@ impl Widget for HeaderWidget {
         } else {
             Style::new().dark_gray()
         };
-        Paragraph::new(Line::from(vec![
-            format!(" {}   ", self.title).into(),
-            ratatui_kit::ratatui::text::Span::styled(format!("[{}]", self.session), session_style),
-        ]))
-        .render(area, buf);
+        let mut lines = vec![Line::from(format!(" {}", self.title))];
+        lines.extend(
+            self.session
+                .lines()
+                .map(|line| Line::from(format!(" {line}")).style(session_style)),
+        );
+        Paragraph::new(lines).render(area, buf);
     }
 }
 
@@ -631,6 +694,50 @@ impl Widget for FormWidget {
     }
 }
 
+#[derive(Clone)]
+struct NetworkWidget {
+    view: NetworkView,
+    index: usize,
+    error: String,
+}
+
+impl Widget for NetworkWidget {
+    fn render(self, area: Rect, buf: &mut ratatui_kit::ratatui::buffer::Buffer) {
+        let view = self.view;
+        let mut lines = Vec::new();
+        for (i, label) in [
+            "智能选路（跨境中转优先 TLS）",
+            "普通中转（允许 TURN / TURNS）",
+            "TLS 中转（仅 TURNS）",
+        ]
+        .iter()
+        .enumerate()
+        {
+            lines.push(if i == self.index {
+                Line::from(format!(" > {label}")).cyan().bold()
+            } else {
+                Line::from(format!("   {label}"))
+            });
+        }
+        let notice = if !self.error.is_empty() {
+            self.error
+        } else if view.notice.is_empty() {
+            "建连成功后记住本设备偏好".into()
+        } else {
+            view.notice
+        };
+        lines.push(Line::from(format!(" {notice}")).yellow());
+        for row in [view.route, view.options, view.sctp, view.reports] {
+            if !row.is_empty() {
+                lines.push(Line::from(format!(" {row}")));
+            }
+        }
+        Paragraph::new(lines)
+            .block(Block::bordered().title(" 网络控制 · 已连接时切换可能短暂中断 "))
+            .render(area, buf);
+    }
+}
+
 /// 底部键位说明。
 #[derive(Clone)]
 struct HelpWidget;
@@ -639,7 +746,7 @@ impl Widget for HelpWidget {
     fn render(self, area: Rect, buf: &mut ratatui_kit::ratatui::buffer::Buffer) {
         Paragraph::new(
             Line::from(
-                " ↑/↓ 选择   空格 启/停   a 新增   d 删除   c 连接/断开   Esc 设备   q 退出 "
+                " ↑/↓ 选择   空格 启/停   a 新增   d 删除   c 连接/断开   r 网络控制   Esc 设备   q 退出 "
                     .dark_gray(),
             )
             .centered(),
@@ -652,6 +759,44 @@ impl Widget for HelpWidget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_panel_distinguishes_selected_mode_from_actual_transport() {
+        let area = Rect::new(0, 0, 40, 10);
+        let mut buf = ratatui_kit::ratatui::buffer::Buffer::empty(area);
+        NetworkWidget {
+            view: NetworkView {
+                route: "relay/srflx  本地 TURN/UDP  ICE 代次 0".into(),
+                options: "TURN 2  TURNS 1  自动切换 未知".into(),
+                notice: "等待信令处理…".into(),
+                ..Default::default()
+            },
+            index: 2,
+            error: String::new(),
+        }
+        .render(area, &mut buf);
+        let row = |y: u16| {
+            (0..area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        };
+        assert!(row(3).contains("> TLS"));
+        assert!(row(5).contains("TURN/UDP"));
+        assert!(row(6).contains("TURNS 1"));
+    }
+
+    #[test]
+    fn narrow_header_keeps_speed_on_its_own_row() {
+        let area = Rect::new(0, 0, 40, 3);
+        let mut buf = ratatui_kit::ratatui::buffer::Buffer::empty(area);
+        HeaderWidget {
+            title: "uunet".into(),
+            session: "全球VIP 跨境 服务端强制中转 监听1 74ms IPv4 relay/srflx\n下载 60.0 KiB/s   上传 32 B/s".into(),
+            running: true,
+        }.render(area, &mut buf);
+        let row: String = (0..area.width).map(|x| buf[(x, 2)].symbol()).collect();
+        assert!(row.contains("60.0 KiB/s") && row.contains("32 B/s"));
+    }
 
     #[test]
     fn form_rows_mark_single_active_field() {

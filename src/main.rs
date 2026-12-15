@@ -1,7 +1,6 @@
 //! uunet — 扫码登录 + 端口映射的终端组网工具(类 tailnet,基于 ratatui-kit)。
 //!
-//! 模块边界:`backend` 是唯一的后端接缝(现为 mock 实现),界面层不直接
-//! 碰网络;后续接入真实 UU 账号 API 与隧道时只替换 backend 内部实现。
+//! `backend` 提供真实账号接口和离线 mock；`controller` 和 `host` 管理映射会话。
 
 use anyhow::Result;
 use clap::Parser;
@@ -20,6 +19,7 @@ mod host_page;
 #[allow(dead_code)]
 mod kcp;
 mod login;
+mod network;
 mod pb;
 mod peer;
 mod portmap;

@@ -128,8 +128,7 @@ impl ConnectionCore {
             .context("close native peer connection")
     }
 
-    /// 会话中途改 ICE 配置(重协商);当前建连时一次配置到位。
-    #[allow(dead_code)]
+    /// 在 ICE restart 协商前应用新的候选策略。
     pub async fn configure_ice(
         &self,
         servers: Vec<RTCIceServer>,

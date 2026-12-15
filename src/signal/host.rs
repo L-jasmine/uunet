@@ -266,12 +266,16 @@ impl Session {
                     .and_then(Value::as_str)
                     .context("缺少offer SDP")?;
                 let restart = data.get("type").and_then(Value::as_str) == Some("restart_ice");
-                let answer = peer.answer(sdp.to_owned(), restart).await?;
+                let network_type = data
+                    .get("ice_network_type")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let answer = peer.answer(sdp.to_owned(), restart, network_type).await?;
                 let attachment = gzip_sdp(&answer)?;
                 let payload = serde_json::json!({"client_id": self.client_id, "data": {
                     "app_control_id": self.app_control_id, "ice_id": self.ice_id,
                     "type": if restart { "restart_ice" } else { "answer" },
-                    "ice_network_type": 0, "sdp": "",
+                    "ice_network_type": network_type, "sdp": "",
                     "gzip_sdp": {"_placeholder": true, "num": 0}}});
                 signal.send_binary_packet(
                     encode_binary_event("soac", &[payload], None, 1)?,

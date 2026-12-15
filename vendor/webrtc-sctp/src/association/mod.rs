@@ -234,7 +234,25 @@ pub struct Association {
     pub(crate) association_internal: Arc<Mutex<AssociationInternal>>,
 }
 
+/// Local sender diagnostics. Counters are cumulative for this association.
+#[derive(Clone, Copy, Debug)]
+pub struct SenderDiagnostics {
+    pub cwnd_bytes: u32,
+    pub fast_retransmits: u64,
+    pub t3_timeouts: u64,
+}
+
 impl Association {
+    /// Skip a sample rather than contending with the association's I/O loop.
+    pub fn sender_diagnostics(&self) -> Option<SenderDiagnostics> {
+        let state = self.association_internal.try_lock().ok()?;
+        Some(SenderDiagnostics {
+            cwnd_bytes: state.cwnd,
+            fast_retransmits: state.stats.get_num_fast_retrans(),
+            t3_timeouts: state.stats.get_num_t3timeouts(),
+        })
+    }
+
     /// server accepts a SCTP stream over a conn
     pub async fn server(config: Config) -> Result<Self> {
         let (a, mut handshake_completed_ch_rx) = Association::new(config, false).await?;

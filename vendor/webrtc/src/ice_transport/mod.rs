@@ -95,7 +95,8 @@ impl RTCIceTransport {
         None
     }
 
-    pub(crate) async fn selected_pair_rtt(&self) -> Option<std::time::Duration> {
+    /// Latest connectivity-check RTT estimate for the selected pair, if measured.
+    pub async fn selected_pair_rtt(&self) -> Option<std::time::Duration> {
         self.gatherer
             .get_agent()
             .await?

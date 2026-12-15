@@ -5,6 +5,11 @@
 //! FILE+PB 就绪 → 按 host.json…(规则文件 `~/.config/uunet/rules/<device>.json`)
 //! 中 enabled 的规则启动本地监听。规则文件变化在 500ms 内生效。
 
+mod metrics;
+mod preference;
+use crate::network::{self, Mode};
+pub(crate) use preference::load as preferred_mode;
+
 use crate::backend::{
     identity,
     nrd::{self, CallError},
@@ -84,11 +89,11 @@ impl std::fmt::Display for NonRetryable {
 
 impl std::error::Error for NonRetryable {}
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default)]
 pub struct MappingStatus {
     pub state: String,
     pub error: Option<String>,
-    pub rules_listening: usize,
+    pub network: Option<network::Handle>,
 }
 
 fn statuses() -> &'static Mutex<HashMap<String, MappingStatus>> {
@@ -118,7 +123,7 @@ fn cancels() -> &'static Mutex<HashMap<String, CancellationToken>> {
 }
 
 /// 启动某设备的映射会话(已在运行则忽略)。
-pub fn connect(device_id: &str) -> Result<()> {
+pub fn connect(device_id: &str, mode: Mode) -> Result<()> {
     if crate::backend::mock_mode() {
         return Err(anyhow!("mock 模式不支持建立映射会话"));
     }
@@ -132,6 +137,7 @@ pub fn connect(device_id: &str) -> Result<()> {
     let device = device_id.to_string();
     tokio::spawn(async move {
         let mut attempt = 0usize;
+        let mut plan = preference::Plan::new(&device, mode);
         loop {
             let state = if attempt == 0 {
                 "连接中".to_string()
@@ -145,7 +151,7 @@ pub fn connect(device_id: &str) -> Result<()> {
                     ..Default::default()
                 },
             );
-            let outcome = run_session(&device, cancel.clone()).await;
+            let outcome = run_session(&device, cancel.clone(), &mut plan).await;
 
             // 用户主动断开,或会话无错结束:不重试。
             if cancel.is_cancelled() || outcome.is_ok() {
@@ -171,7 +177,7 @@ pub fn connect(device_id: &str) -> Result<()> {
                     MappingStatus {
                         state: "失败".into(),
                         error: Some(format!("{error:#}")),
-                        rules_listening: 0,
+                        network: None,
                     },
                 );
                 break;
@@ -188,7 +194,7 @@ pub fn connect(device_id: &str) -> Result<()> {
                     MappingStatus {
                         state: "失败".into(),
                         error: Some(format!("{error:#}")),
-                        rules_listening: 0,
+                        network: None,
                     },
                 );
                 break;
@@ -206,7 +212,7 @@ pub fn connect(device_id: &str) -> Result<()> {
                 MappingStatus {
                     state: format!("重连中({attempt}/{MAX_RECONNECTS})"),
                     error: Some(first_line),
-                    rules_listening: 0,
+                    network: None,
                 },
             );
             tokio::select! {
@@ -224,7 +230,7 @@ pub fn connect(device_id: &str) -> Result<()> {
 
 /// 停止某设备的映射会话。
 pub fn disconnect(device_id: &str) {
-    if let Some(cancel) = cancels().lock().unwrap().remove(device_id) {
+    if let Some(cancel) = cancels().lock().unwrap().get(device_id) {
         cancel.cancel();
     }
 }
@@ -239,7 +245,11 @@ pub(crate) fn is_running(device_id: &str) -> bool {
 
 // ---- 会话主体 ----
 
-async fn run_session(device_id: &str, cancel: CancellationToken) -> Result<()> {
+async fn run_session(
+    device_id: &str,
+    cancel: CancellationToken,
+    plan: &mut preference::Plan,
+) -> Result<()> {
     let stored = match session::load() {
         Ok(Some(stored)) => stored,
         Ok(None) => {
@@ -249,12 +259,40 @@ async fn run_session(device_id: &str, cancel: CancellationToken) -> Result<()> {
         }
         Err(error) => return Err(anyhow::Error::new(NonRetryable(error))),
     };
-    // 设备号已随 ensure_registered 落库;本函数暂不直接使用,保留备查。
-    #[allow(unused_variables)]
-    let my_device_id = identity::ensure_registered().await?.device_id;
-    let mut client = nrd::NrdClient::new(identity::ensure_registered().await?)?;
+    let identity = identity::ensure_registered().await?;
+    let my_device_id = identity.device_id.clone();
+    let mut client = nrd::NrdClient::new(identity)?;
     client.set_account(&stored.user_id, &stored.token);
 
+    // 会员名称仅用于显示，不能取代服务端签发的具体权益。
+    let profile = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        client.get::<serde_json::Value>(nrd::USER_INFO_PATH, nrd::Scope::AccountDevice),
+    );
+    let (rights, profile) = tokio::select! {
+        _ = cancel.cancelled() => return Ok(()),
+        pair = async { tokio::join!(client.query_rights(), profile) } => pair,
+    };
+    let tier = match profile
+        .ok()
+        .and_then(Result::ok)
+        .filter(|p| p["user_id"].as_str() == Some(&stored.user_id))
+        .and_then(|p| p["member_type"].as_u64())
+    {
+        Some(0) => "免费版",
+        Some(1) => "VIP",
+        Some(2) => "全球VIP",
+        _ => "会员未知",
+    };
+    let rights = rights
+        .inspect_err(|error| {
+            tracing::warn!(%error, "mapping rights unavailable; no entitlement snapshot");
+        })
+        .ok();
+    let allowed = |name| rights.as_ref().and_then(|r| r.enabled(name));
+    let request_relay = plan.mode != Mode::Auto;
+    let relay_right = allowed("relay_connection");
+    tracing::info!(tier, verified = rights.is_some(), international = ?allowed("international_connect"), relay = ?relay_right, request_relay, "mapping rights");
     let room = match client.join_device(device_id, false).await {
         Ok(room) => room,
         Err(CallError::Business(ref business)) if business.code == 1136 => {
@@ -272,41 +310,74 @@ async fn run_session(device_id: &str, cancel: CancellationToken) -> Result<()> {
         Err(error) => return Err(anyhow!("{error}")),
     };
     room.validate()?;
+    let international = room.international_connect;
+    let frames = crate::pb::build_port_mapping_connect_frames(&my_device_id, 2, rights.as_ref())?;
     let mut signal_session =
         SignalSession::connect_observed(room, SignalRole::Controller, &cancel, None).await?;
 
-    let frames = crate::pb::build_port_mapping_connect_frames(device_id, 2)?;
     let info = signal_session.start_control(frames).await?;
-
+    // A stored preference is not authorization. Re-check each room, and use
+    // the server's ordinary policy if a preferred route isn't available.
+    let fallback = plan.fallback
+        || (request_relay && (relay_right != Some(true) || plan.mode.servers(&info).is_err()));
+    let mode = if fallback { Mode::Auto } else { plan.mode };
+    if fallback {
+        tracing::warn!(preferred=?plan.mode, "mapping fallback to server defaults");
+    }
+    let mut network = network::Session::new(&info, mode, rights);
+    network.configure_smart(&info, international, fallback);
+    let handle = network.handle.clone();
+    tracing::info!(
+        ?international,
+        forced = info.force_relay,
+        ?mode,
+        "mapping route policy"
+    );
+    let servers = match mode.servers(&info) {
+        Ok(servers) => servers,
+        Err(error) => {
+            let _ = signal_session.close().await;
+            return Err(NonRetryable(error).into());
+        }
+    };
+    // If startup fails before FILE + PB are ready, the next attempt must not
+    // repeatedly try the same failing TLS-only configuration.
+    plan.fallback = mode == Mode::Tls;
     let session_cancel = cancel.child_token();
     let (peer, mut candidates) = ControllerPeer::new(
-        info.ice_servers_struct(),
-        info.force_relay,
+        servers,
+        info.force_relay || mode != Mode::Auto,
         session_cancel.clone(),
     )
     .await?;
-    signal_session
-        .negotiate(&info, &peer, &mut candidates)
-        .await?;
-    tracing::info!(target = %device_id, "controller session negotiated");
-
-    // FILE 通道 + PB 握手就绪(omarchyuu wait_port_mapping_ready 等价)。
-    // 超时错误有意吞掉:ended() 分支直接返回,由后续监听/echo 失败兜底。
-    #[allow(unused_must_use)]
-    tokio::time::timeout(std::time::Duration::from_secs(15), async {
-        loop {
-            if peer.file_ready() && peer.handshake_connected() {
-                return;
+    let setup = async {
+        signal_session
+            .negotiate(&info, &peer, &mut candidates)
+            .await?;
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while !peer.file_ready() || !peer.handshake_connected() {
+                anyhow::ensure!(!peer.ended(), "握手完成前连接已关闭");
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }
-            if peer.ended() {
-                return; // 外层 timeout 之上无法返回错误,直接结束由超时兜底
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        }
-    })
-    .await
-    .map_err(|_| anyhow!("转发通道或握手未在 15 秒内就绪"));
+            Ok(())
+        })
+        .await
+        .map_err(|_| anyhow!("转发通道或握手未在 15 秒内就绪"))?
+    };
+    let ready: Result<()> = tokio::select! {
+        result = setup => result,
+        _ = cancel.cancelled() => Err(anyhow!("连接已取消")),
+    };
+    if let Err(error) = ready {
+        let _ = peer.close().await;
+        let _ = signal_session.close().await;
+        return Err(error);
+    }
     tracing::info!(target = %device_id, "controller forwarding ready");
+    plan.fallback = false;
+    if !fallback {
+        plan.remember(device_id, mode);
+    }
 
     set_status(
         device_id,
@@ -320,15 +391,25 @@ async fn run_session(device_id: &str, cancel: CancellationToken) -> Result<()> {
     let transport = peer.transport();
     let mut listeners: HashMap<u64, (Rule, CancellationToken, Arc<Mutex<forward::RuleStatus>>)> =
         HashMap::new();
-    let (probe_notify, _probe_watch) = tokio::sync::watch::channel(());
-    #[allow(unused_mut)]
-    let mut keep_alive_shutdown = tokio::sync::oneshot::channel();
-    let alive = signal_session.keep_alive_controller(keep_alive_shutdown.1, peer, candidates, info);
+    let mut metrics = metrics::Metrics::new();
+    let dtls = peer.dtls();
+    let region = match international {
+        Some(true) => "跨境",
+        Some(false) => "境内",
+        None => "区域未知",
+    };
+    let keep_alive_shutdown = tokio::sync::oneshot::channel();
+    let alive = signal_session.keep_alive_controller(
+        keep_alive_shutdown.1,
+        &peer,
+        candidates,
+        info,
+        network,
+    );
     tokio::pin!(alive);
     let outcome = loop {
-        if cancel.is_cancelled() {
-            let _ = keep_alive_shutdown.0.send(());
-            break Ok(());
+        if let Some(choice) = handle.take_choice() {
+            plan.remember(device_id, choice);
         }
         let desired: Vec<Rule> = load_rules(device_id)
             .into_iter()
@@ -370,10 +451,14 @@ async fn run_session(device_id: &str, cancel: CancellationToken) -> Result<()> {
                 .await;
             });
             listeners.insert(rule.id, (rule, stop, status));
-            let _ = probe_notify;
             drop(probe);
         }
-        // 汇总状态
+        metrics
+            .sample(
+                dtls.ice_transport(),
+                listeners.values().map(|(_, _, status)| status),
+            )
+            .await;
         let listening = listeners
             .values()
             .filter(|(_, _, status)| lock_status(status).listening)
@@ -384,13 +469,21 @@ async fn run_session(device_id: &str, cancel: CancellationToken) -> Result<()> {
         set_status(
             device_id,
             MappingStatus {
-                state: format!("已连接(监听 {listening})"),
+                state: format!(
+                    "{tier} {region} {} 监听{listening} {}",
+                    handle.snapshot().policy,
+                    metrics.line
+                ),
                 error,
-                rules_listening: listening,
+                network: Some(handle.clone()),
             },
         );
         tokio::select! {
-            _ = cancel.cancelled() => { let _ = keep_alive_shutdown.0.send(()); break Ok(()); }
+            _ = session_cancel.cancelled() => {
+                let _ = keep_alive_shutdown.0.send(());
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut alive).await;
+                break if cancel.is_cancelled() { Ok(()) } else { Err(anyhow!("转发通道已断开")) };
+            }
             result = &mut alive => {
                 break result;
             }
@@ -400,6 +493,13 @@ async fn run_session(device_id: &str, cancel: CancellationToken) -> Result<()> {
     for (_, (_, stop, _)) in listeners.drain() {
         stop.cancel();
     }
+    if let Some(choice) = handle.take_choice() {
+        plan.remember(device_id, choice);
+    }
+    if handle.snapshot().tls_in_flight && !cancel.is_cancelled() {
+        plan.fallback = true;
+    }
+    let _ = peer.close().await;
     outcome
 }
 

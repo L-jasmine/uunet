@@ -1,12 +1,6 @@
-//! Signaling session for the uunet host role: Engine.IO v4 / Socket.IO v4
-//! over WSS.
-//!
-//! Copied from omarchyuu `src/transport/signal/mod.rs` and trimmed to the
-//! host path only: connect + room login, reconnect-key refresh, ping/pong,
-//! and host event dispatch. All controller-side negotiation (offer, ICE
-//! exchange, network switching) lives in omarchyuu and is intentionally
-//! absent; the framing codec (`wire`) and TLS verification (`tls`) are
-//! unmodified copies.
+//! Controller and host signaling (Engine.IO v4 / Socket.IO v4 over WSS).
+//! Adapted from omarchyuu and OpenUUYC. The controller keep-alive loop owns
+//! both trickle ICE and route changes; no second socket reader is started.
 
 use crate::backend::nrd::RoomSession;
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -34,7 +28,7 @@ pub const CONTROLLING_HEADER: &str = "X-NRD-CONTROLLING";
 const STREAMER_VERSION_HEADER: &str = "streamer_version";
 const STREAMER_FLAG_HEADER: &str = "streamer_flag";
 /// omarchyuu `protocol::official_version::SDK`.
-const STREAMER_VERSION: &str = "V4.14.2";
+const STREAMER_VERSION: &str = "V4.16.1";
 const STREAMER_FLAG: &str = r#"{"sdp_flags":{"gzip_sdp":true}}"#;
 const ROOM_INFO_ACK_ID: u64 = 1;
 const CONTROL_ACK_ID: u64 = 2;
@@ -237,25 +231,48 @@ impl SignalSession {
         >,
     ) -> Result<()> {
         let offer = peer.offer().await?;
-        let attachment = wire::gzip_sdp(&offer)?;
+        self.send_offer(info, &offer, 3, false)?;
+        self.exchange_ice(info, peer, candidates).await
+    }
+
+    fn send_offer(
+        &mut self,
+        info: &ControlSessionInfo,
+        offer: &str,
+        kind: u8,
+        restart: bool,
+    ) -> Result<()> {
+        let attachment = wire::gzip_sdp(offer)?;
         let payload = serde_json::json!({
             "client_id": info.client_id,
             "data": {
                 "app_control_id": info.app_control_id,
                 "gzip_sdp": { "_placeholder": true, "num": 0 },
                 "ice_id": info.ice_id,
-                "ice_network_type": 3,
+                "ice_network_type": kind,
                 "sdp": "",
-                "type": "offer"
+                "type": if restart { "restart_ice" } else { "offer" }
             }
         });
         self.send_binary_packet(
             wire::encode_binary_event("soac", &[payload], None, 1)?,
             attachment,
         )?;
+        Ok(())
+    }
+
+    async fn exchange_ice(
+        &mut self,
+        info: &ControlSessionInfo,
+        peer: &crate::peer::controller::ControllerPeer,
+        candidates: &mut tokio::sync::mpsc::UnboundedReceiver<
+            webrtc::ice_transport::ice_candidate::RTCIceCandidateInit,
+        >,
+    ) -> Result<()> {
         tracing::info!("controller offer sent; exchanging ICE");
+        // Don't put packets back into next_packet's queue until negotiation ends.
+        let mut settings = VecDeque::new();
         let result = timeout(WEBRTC_CONNECT_TIMEOUT, async {
-            let mut answer_installed = false;
             loop {
                 if peer.connected() {
                     self.transport.set_controlling(true);
@@ -272,9 +289,13 @@ impl SignalSession {
                                 "ice_network_type": 0, "type": "candidate", "candidate": candidate}});
                             self.send_text(encode_event("soac", &[payload], None)?).await?;
                         }
-                        None => {}
+                        None => bail!("ICE 候选通道已关闭")
                     },
                     packet = self.next_packet() => match packet? {
+                        packet if matches!(&packet, EnginePacket::Message(SocketPacket::Event { event, .. }) if event == "forward_setting") => {
+                            if settings.len() == 32 { settings.pop_front(); }
+                            settings.push_back(packet);
+                        }
                         EnginePacket::Message(SocketPacket::Event { event, args, .. })
                             if event == "soac" =>
                         {
@@ -293,11 +314,9 @@ impl SignalSession {
                                         tracing::warn!(%error, restart_ice, "remote answer rejected");
                                         continue;
                                     }
-                                    answer_installed = true;
                                     tracing::info!("controller installed remote answer");
                                 }
-                                Some(negotiation::RemoteSoac::Candidate(candidate))
-                                    if answer_installed =>
+                                Some(negotiation::RemoteSoac::Candidate(candidate)) =>
                                 {
                                     if let Err(error) =
                                         peer.add_remote_candidate(candidate).await
@@ -305,7 +324,6 @@ impl SignalSession {
                                         tracing::warn!(%error, "discarded rejected remote ICE candidate");
                                     }
                                 }
-                                Some(negotiation::RemoteSoac::Candidate(_)) => {}
                                 None => {}
                             }
                         }
@@ -332,6 +350,8 @@ impl SignalSession {
         match result {
             Ok(inner) => {
                 inner?;
+                settings.append(&mut self.deferred);
+                self.deferred = settings;
                 tracing::info!("controller negotiation complete");
                 Ok(())
             }
@@ -351,12 +371,15 @@ impl SignalSession {
     pub(crate) async fn keep_alive_controller(
         mut self,
         shutdown: oneshot::Receiver<()>,
-        peer: crate::peer::controller::ControllerPeer,
+        peer: &crate::peer::controller::ControllerPeer,
         mut candidates: tokio::sync::mpsc::UnboundedReceiver<
             webrtc::ice_transport::ice_candidate::RTCIceCandidateInit,
         >,
         info: ControlSessionInfo,
+        mut network: crate::network::Session,
     ) -> Result<()> {
+        let mut network_tick = tokio::time::interval(Duration::from_millis(250));
+        network_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut next_key_check = tokio::time::Instant::now() + RECONNECT_KEY_CHECK_INTERVAL;
         let mut pending_key_refresh: Option<(u64, tokio::time::Instant)> = None;
         let signal_result = tokio::select! {
@@ -365,6 +388,29 @@ impl SignalSession {
             result = async {
             loop {
             tokio::select! {
+                _ = network_tick.tick() => {
+                    network.sample(peer).await;
+                    let Some(request) = network.take_request() else {continue;};
+                    if !self.transport.is_connected() || !peer.ready_for_restart() {
+                        network.fail("线路尚未就绪，请稍后重试");
+                        continue;
+                    }
+                    let servers = match request.mode.servers(&info) {
+                        Ok(list) => list,
+                        Err(error) => { network.fail(&error.to_string()); continue; }
+                    };
+                    let previous = peer.dtls().ice_transport().get_selected_candidate_pair().await.map(|p| p.local.generation);
+                    match peer.restart_offer(servers, info.force_relay || request.kind != 3).await {
+                        Ok(offer) => {
+                            self.send_offer(&info, &offer, request.kind, true)?;
+                            network.submitted(request, previous);
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "ICE restart failed");
+                            network.fail("无法发起重协商，请检查当前线路");
+                        }
+                    }
+                }
                 candidate = candidates.recv() => match candidate {
                     Some(candidate) => {
                         let Some(candidate) = peer.local_candidate(candidate).await else {
@@ -402,6 +448,9 @@ impl SignalSession {
                 packet = self.next_packet() => {
                     match packet {
                         Err(error) => break Err(error),
+                        Ok(EnginePacket::Message(SocketPacket::Event { event, args, .. })) if event == "forward_setting" => {
+                            network.forward(&args, &info);
+                        }
                         Ok(EnginePacket::Message(SocketPacket::Event { event, args, .. }))
                             if event == "soac" =>
                         {
@@ -416,6 +465,8 @@ impl SignalSession {
                                 Some(negotiation::RemoteSoac::Answer { sdp, .. }) => {
                                     if let Err(error) = peer.set_remote_answer(sdp).await {
                                         tracing::warn!(%error, "remote answer rejected; session retained");
+                                    } else {
+                                        network.answered();
                                     }
                                 }
                                 Some(negotiation::RemoteSoac::Candidate(candidate)) => {

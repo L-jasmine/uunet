@@ -64,9 +64,17 @@ Keys inside the TUI are shown at the bottom of each page:
 - **Devices** — `Enter` opens the selected device's mapping page, `h` the
   controlled whitelist page
 - **Mapping page** — `a` add rule, `Space` enable/disable, `c` connect or
-  disconnect the mapping session, `d` delete
+  disconnect the mapping session, `r` network controls, `d` delete
 - **Host page** — manage the dial whitelist (targets this machine may be
   asked to connect to)
+
+### Comparing routes (0.3 development build)
+
+`c` uses the last successful per-device choice. New devices use smart selection: connect with the server defaults first, then try one TLS restart only on an actual cross-border relay when both rights are verified, automatic switching is not disabled and TURNS is available. Domestic and direct routes are left alone. If account rights cannot be verified, automatic mode can still connect without an entitlement snapshot. Press `r`, choose with ↑/↓ and press Enter to connect or restart ICE on the current session. Esc returns to the rules. Automatic mode honors server-forced relay. Manual relay requires verified access. Ordinary relay allows TURN and TURNS; TLS relay only uses server-provided `turns:` URLs. TLS does not guarantee a faster or different server.
+
+Allow at least five seconds between requests. The panel shows the actual local relay protocol, ICE generation and local SCTP sender counters, not the remote download retransmission rate. Switching can interrupt TCP streams. If unconfirmed after 15 seconds, check the selected route or disconnect with `c` and reconnect via the panel. Reconnects use the last confirmed manual choice. If TLS startup fails or a connection drops during the upgrade, the next retry uses server defaults. Automatic upgrades and temporary fallback never overwrite the preference.
+
+The mapping header shows the room's cross-border flag, ICE candidate types (`relay` on either side indicates a relay), ICE RTT, and aggregate TCP payload rates in B/s, KiB/s or MiB/s from the controller's perspective. Compare the same file, direction and target. Filter logs for `mapping rights`, `mapping route policy` and `mapping sample`; do not share raw logs or session files.
 
 ### Configuration files
 
@@ -75,6 +83,7 @@ Keys inside the TUI are shown at the bottom of each page:
 | `~/.config/uunet/identity.json` | local device identity (`client_id`, server-issued `device_id`) |
 | `~/.config/uunet/session.json` | login token (chmod 600, written after QR login) |
 | `~/.config/uunet/host.json` | dial whitelist for the controlled side |
+| `~/.config/uunet/routes/<device>.json` | per-device network preference (auto / relay / tls) |
 | `~/.config/uunet/rules/<device>.json` | per-device port-mapping rules |
 | `~/.uunet/logs/` | rolling log files |
 

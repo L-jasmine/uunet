@@ -33,6 +33,9 @@ use webrtc::track::track_local::{TrackLocal, track_local_static_rtp::TrackLocalS
 
 pub(crate) struct Peer {
     core: ConnectionCore,
+    ice_servers: Vec<RTCIceServer>,
+    forced_relay: bool,
+    relay_only: AtomicBool,
     cancel: CancellationToken,
     #[allow(dead_code)]
     connected: Arc<AtomicBool>,
@@ -136,6 +139,9 @@ impl Peer {
         ));
         let peer = Self {
             core,
+            ice_servers,
+            forced_relay: relay,
+            relay_only: AtomicBool::new(relay),
             cancel,
             connected,
             kcp,
@@ -290,7 +296,25 @@ impl Peer {
     }
 
     /// 应答主控 offer;返回带 UU SDP 属性的 answer。
-    pub(crate) async fn answer(&self, sdp: String, restart: bool) -> Result<String> {
+    async fn restart_network(&self, network_type: u64) -> Result<()> {
+        let (servers, relay) = restart_policy(&self.ice_servers, self.forced_relay, network_type)?;
+        let policy = if relay {
+            RTCIceTransportPolicy::Relay
+        } else {
+            RTCIceTransportPolicy::All
+        };
+        self.core.configure_ice(servers, policy).await?;
+        self.relay_only.store(relay, Ordering::Release);
+        tracing::info!(network_type, relay, "host ICE restart policy applied");
+        Ok(())
+    }
+
+    pub(crate) async fn answer(
+        &self,
+        sdp: String,
+        restart: bool,
+        network_type: u64,
+    ) -> Result<String> {
         tracing::info!(sdp_bytes = sdp.len(), restart, "host received video offer");
         // H1 固定全 SCTP:不回 a=x-uuremote-mix-kcp,KCP 载体是 H2 的开关。
         let fragments: HashSet<String> = sdp
@@ -301,7 +325,9 @@ impl Peer {
         anyhow::ensure!(!fragments.is_empty(), "主控SDP缺少ICE代次");
         let description =
             webrtc::peer_connection::sdp::session_description::RTCSessionDescription::offer(sdp)?;
-        let _ = restart;
+        if restart {
+            self.restart_network(network_type).await?;
+        }
         let mut ice = self.remote_ice.lock().await;
         self.core
             .connection
@@ -382,7 +408,9 @@ impl Peer {
             return None;
         }
         let mut candidate = candidate;
-        if candidate.candidate.is_empty() {
+        if candidate.candidate.is_empty()
+            || (self.relay_only.load(Ordering::Acquire) && !is_relay(&candidate.candidate))
+        {
             return None;
         }
         if candidate.sdp_mid.as_ref().is_none_or(String::is_empty) {
@@ -413,6 +441,68 @@ impl Peer {
     pub(crate) async fn close(&self) -> Result<()> {
         self.cancel.cancel();
         self.core.close().await
+    }
+}
+
+fn is_relay(candidate: &str) -> bool {
+    let mut fields = candidate.split_ascii_whitespace();
+    fields.nth(6) == Some("typ")
+        && fields
+            .next()
+            .is_some_and(|v| v.eq_ignore_ascii_case("relay"))
+}
+
+fn restart_policy(
+    original: &[RTCIceServer],
+    forced: bool,
+    kind: u64,
+) -> Result<(Vec<RTCIceServer>, bool)> {
+    anyhow::ensure!(kind <= 3, "未知 ICE 网络类型");
+    let mut servers = original.to_vec();
+    if kind == 1 {
+        for server in &mut servers {
+            server.urls.retain(|url| {
+                url.split_once(':')
+                    .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("turns"))
+            });
+        }
+        servers.retain(|server| !server.urls.is_empty());
+        anyhow::ensure!(!servers.is_empty(), "会话未提供 TURNS 服务器");
+    }
+    Ok((servers, forced || kind <= 1))
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    #[test]
+    fn relay_mode_rejects_host_and_reflexive_candidates() {
+        let prefix = "candidate:1 1 udp 10 192.0.2.1 9000 typ";
+        assert!(is_relay(&format!("{prefix} relay raddr 0.0.0.0 rport 0")));
+        assert!(!is_relay(&format!("{prefix} host")));
+        assert!(!is_relay(&format!("{prefix} srflx ufrag relay")));
+        assert!(!is_relay(""));
+    }
+
+    #[test]
+    fn restart_preserves_forced_relay_and_filters_tls_endpoints() {
+        let original = [RTCIceServer {
+            urls: vec![
+                "turn:example.invalid".into(),
+                "turns:example.invalid".into(),
+            ],
+            ..Default::default()
+        }];
+        let (tls, relay) = restart_policy(&original, false, 1).unwrap();
+        assert!(relay);
+        assert_eq!(tls[0].urls, ["turns:example.invalid"]);
+        assert_eq!(original[0].urls.len(), 2);
+        assert!(restart_policy(&original, false, 0).unwrap().1);
+        assert!(!restart_policy(&original, false, 2).unwrap().1);
+        assert!(restart_policy(&original, true, 3).unwrap().1);
+        assert!(restart_policy(&[], false, 1).is_err());
+        assert!(restart_policy(&original, false, 4).is_err());
     }
 }
 

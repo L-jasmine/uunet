@@ -503,6 +503,11 @@ impl RTCSctpTransport {
         Err(Error::ErrMaxDataChannelID)
     }
 
+    /// Local SCTP sender only; these counters do not describe the remote sender.
+    pub async fn sender_diagnostics(&self) -> Option<sctp::association::SenderDiagnostics> {
+        self.association().await?.sender_diagnostics()
+    }
+
     pub(crate) async fn association(&self) -> Option<Arc<Association>> {
         let sctp_association = self.sctp_association.lock().await;
         sctp_association.clone()

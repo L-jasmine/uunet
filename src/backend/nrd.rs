@@ -9,9 +9,11 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::Sha256;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub(crate) mod entitlements;
+
 const BASE_URL: &str = "https://api.nrd.nie.163.com";
 /// 当前官方客户端版本基线(omarchyuu protocol::official_version::CLIENT)。
-pub(crate) const CLIENT_VERSION: &str = "4.48.4.6020";
+pub(crate) const CLIENT_VERSION: &str = "4.50.0.6652";
 const SIGNING_KEY: &[u8] = b"alWiSzXZTLu3WfFnw13uBru3";
 const PACKAGE_NAME: &str = "com.netease.uuremote";
 const CHANNEL: &str = "gwqd";
@@ -267,7 +269,7 @@ impl NrdClient {
         body: Vec<u8>,
         timeout: Duration,
     ) -> CallResult<T> {
-        let headers = self.signed_headers(method.as_str(), path, &body, scope);
+        let headers = self.signed_headers(method.as_str(), path, &body, scope, None);
         let mut request = self
             .http
             .request(method.clone(), format!("{BASE_URL}{path}"))
@@ -318,6 +320,7 @@ impl NrdClient {
         path: &str,
         body: &[u8],
         scope: Scope,
+        nonce: Option<&str>,
     ) -> reqwest::header::HeaderMap {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -347,6 +350,9 @@ impl NrdClient {
             && let Some(user_id) = &self.user_id
         {
             pairs.push(("x-param-user-id".into(), user_id.clone()));
+        }
+        if let Some(nonce) = nonce {
+            pairs.push(("x-param-nonce".into(), nonce.into()));
         }
         pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
@@ -488,6 +494,8 @@ pub struct DeviceListData {
 /// (字段集对应 omarchyuu `account::api::RoomSession`)。
 #[derive(Clone, Deserialize)]
 pub struct RoomSession {
+    #[serde(default)]
+    pub international_connect: Option<bool>,
     pub token: String,
     #[serde(default)]
     pub ws_connect_timeout_ms: i32,

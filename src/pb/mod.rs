@@ -294,6 +294,7 @@ pub(crate) struct ControlFrames {
 pub(crate) fn build_port_mapping_connect_frames(
     controller_device_id: &str,
     ack_id: u64,
+    rights: Option<&crate::backend::nrd::entitlements::VerifiedRights>,
 ) -> anyhow::Result<ControlFrames> {
     use wire::{bytes_field, signed_int32_field, varint_field};
     if controller_device_id.len() != 16
@@ -332,6 +333,11 @@ pub(crate) fn build_port_mapping_connect_frames(
         12,
         crate::backend::nrd::CLIENT_VERSION.as_bytes(),
     );
+    if let Some(rights) = rights {
+        let (schedule, now) = rights.wire()?;
+        bytes_field(&mut options, 13, schedule.as_bytes());
+        varint_field(&mut options, 14, now);
+    }
     Ok(ControlFrames {
         header: format!("451-{ack_id}{}", serde_json::to_string(&event)?),
         attachment: options,

@@ -26,6 +26,8 @@ pub struct ControlSessionInfo {
     #[serde(default)]
     pub force_relay: bool,
     #[serde(default)]
+    pub auto_switch_network: Option<bool>,
+    #[serde(default)]
     pub app_control_id: String,
 }
 

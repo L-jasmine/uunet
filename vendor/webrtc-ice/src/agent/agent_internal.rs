@@ -1262,10 +1262,10 @@ impl AgentInternal {
 
     pub(super) async fn networks_failed(
         &self,
-        adapter_types: &std::collections::HashSet<u32>,
+        networks: &std::collections::HashSet<String>,
         generation: u32,
     ) {
-        if adapter_types.is_empty() {
+        if networks.is_empty() {
             return;
         }
         let _serial = self.controller_serial.lock().await;
@@ -1279,7 +1279,7 @@ impl AgentInternal {
             .await
             .iter()
             .filter(|pair| {
-                adapter_types.contains(&pair.local_candidate().adapter_type())
+                networks.contains(&pair.local_port.network_key())
                     && !pair.pruned.load(Ordering::Relaxed)
             })
             .cloned()
