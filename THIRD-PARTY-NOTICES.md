@@ -15,6 +15,8 @@ The signaling layer (`src/signal/`), WebRTC negotiation and connection core
 protocol and transport (`src/forward/`), the KCP control transport
 (`src/kcp/`), the RS-FEC GF(256) math (`src/fec.rs`), and portions of the
 peer and session orchestration are copied and adapted from those projects.
+The account entitlement verifier (`src/backend/nrd/entitlements.rs`) and
+network control logic (`src/network.rs`) also adapt OpenUUYC main at `7922e25c`.
 
 These portions remain subject to the upstream **OpenUUYC Copyright,
 Provenance and License Notice**, reproduced verbatim in

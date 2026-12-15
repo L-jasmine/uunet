@@ -68,7 +68,7 @@ Keys inside the TUI are shown at the bottom of each page:
 - **Host page** — manage the dial whitelist (targets this machine may be
   asked to connect to)
 
-### Comparing routes (0.3 development build)
+### Comparing routes
 
 `c` uses the last successful per-device choice. New devices use smart selection: connect with the server defaults first, then try one TLS restart only on an actual cross-border relay when both rights are verified, automatic switching is not disabled and TURNS is available. Domestic and direct routes are left alone. If account rights cannot be verified, automatic mode can still connect without an entitlement snapshot. Press `r`, choose with ↑/↓ and press Enter to connect or restart ICE on the current session. Esc returns to the rules. Automatic mode honors server-forced relay. Manual relay requires verified access. Ordinary relay allows TURN and TURNS; TLS relay only uses server-provided `turns:` URLs. TLS does not guarantee a faster or different server.
 
