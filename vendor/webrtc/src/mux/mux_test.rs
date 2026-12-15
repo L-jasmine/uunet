@@ -21,7 +21,7 @@ async fn test_no_endpoints() -> crate::error::Result<()> {
         buffer_size: TEST_PIPE_BUFFER_SIZE,
     });
 
-    Mux::dispatch(&[0], Instant::now(), &m.endpoints).await?;
+    Mux::dispatch(&[0], Instant::now(), &m.endpoints, &m.meter).await?;
     m.close().await;
 
     Ok(())

@@ -113,6 +113,8 @@ pub(crate) struct RtxTimer<T: 'static + RtxTimerObserver + Send> {
     pub(crate) max_retrans: usize,
     pub(crate) close_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
     generation: Arc<AtomicU64>,
+    // Scheduled interval including backoff; zero when stopped. Diagnostic only.
+    interval_ms: Arc<AtomicU64>,
 }
 
 impl<T: 'static + RtxTimerObserver + Send> RtxTimer<T> {
@@ -130,7 +132,12 @@ impl<T: 'static + RtxTimerObserver + Send> RtxTimer<T> {
             max_retrans,
             close_tx: Arc::new(Mutex::new(None)),
             generation: Arc::new(AtomicU64::new(0)),
+            interval_ms: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub(crate) fn interval_ms(&self) -> u64 {
+        self.interval_ms.load(Ordering::Relaxed)
     }
 
     /// start starts the timer.
@@ -149,6 +156,7 @@ impl<T: 'static + RtxTimerObserver + Send> RtxTimer<T> {
 
             let (close_tx, close_rx) = mpsc::channel(1);
             *close = Some(close_tx);
+            self.interval_ms.store(calculate_next_timeout(rto, 0), Ordering::Relaxed);
             (
                 close_rx,
                 self.generation
@@ -162,6 +170,7 @@ impl<T: 'static + RtxTimerObserver + Send> RtxTimer<T> {
         let close_tx = Arc::clone(&self.close_tx);
         let timeout_observer = self.timeout_observer.clone();
         let generation = self.generation.clone();
+        let interval_ms = self.interval_ms.clone();
 
         tokio::spawn(async move {
             let mut n_rtos = 0;
@@ -173,6 +182,11 @@ impl<T: 'static + RtxTimerObserver + Send> RtxTimer<T> {
                 } else {
                     interval
                 };
+                if n_rtos > 0 {
+                    let _close = close_tx.lock().await;
+                    if generation.load(Ordering::SeqCst) != epoch { break; }
+                    interval_ms.store(interval, Ordering::Relaxed);
+                }
                 let timer = tokio::time::sleep(Duration::from_millis(interval));
                 tokio::pin!(timer);
 
@@ -201,6 +215,7 @@ impl<T: 'static + RtxTimerObserver + Send> RtxTimer<T> {
                             let mut close = close_tx.lock().await;
                             if generation.load(Ordering::SeqCst) == epoch {
                                 *close = None;
+                                interval_ms.store(0, Ordering::Relaxed);
                             }
                             break;
                         }
@@ -218,6 +233,7 @@ impl<T: 'static + RtxTimerObserver + Send> RtxTimer<T> {
         let mut close_tx = self.close_tx.lock().await;
         self.generation.fetch_add(1, Ordering::SeqCst);
         close_tx.take();
+        self.interval_ms.store(0, Ordering::Relaxed);
     }
 
     /// isRunning tests if the timer is running.

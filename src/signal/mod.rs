@@ -182,7 +182,7 @@ impl SignalSession {
         self.send_binary_packet(frames.header, frames.attachment)?;
         let mut info = timeout(CONTROL_TIMEOUT, self.wait_control_ack())
             .await
-            .context("控制握手超时")??;
+            .context("信令控制握手超时（10 秒内未收到 control ACK）")??;
         info.app_control_id = frames.app_control_id;
         tracing::debug!(
             ice_server_count = info.ice_servers.len(),
@@ -242,6 +242,7 @@ impl SignalSession {
         kind: u8,
         restart: bool,
     ) -> Result<()> {
+        tracing::info!(restart, network_type = kind, "mapping SOAC offer");
         let attachment = wire::gzip_sdp(offer)?;
         let payload = serde_json::json!({
             "client_id": info.client_id,
@@ -356,12 +357,21 @@ impl SignalSession {
                 Ok(())
             }
             Err(_) => {
-                if let Some(handshake_failure) =
-                    peer.ended().then_some(()).and(None::<anyhow::Error>)
-                {
-                    return Err(handshake_failure);
+                let selected = peer
+                    .dtls()
+                    .ice_transport()
+                    .get_selected_candidate_pair()
+                    .await
+                    .is_some();
+                tracing::warn!(
+                    selected,
+                    ended = peer.ended(),
+                    "mapping WebRTC negotiation timeout"
+                );
+                if selected {
+                    bail!("WebRTC 连接超时（12 秒，ICE 已选路）")
                 }
-                anyhow::bail!("WebRTC 未能在官方 12 秒窗口内连接")
+                bail!("ICE 选路超时（12 秒，未选中候选对）")
             }
         }
     }
@@ -389,6 +399,7 @@ impl SignalSession {
             loop {
             tokio::select! {
                 _ = network_tick.tick() => {
+                    if !peer.handshake_connected() || !peer.file_ready() {continue;}
                     network.sample(peer).await;
                     let Some(request) = network.take_request() else {continue;};
                     if !self.transport.is_connected() || !peer.ready_for_restart() {

@@ -95,6 +95,16 @@ impl RTCIceTransport {
         None
     }
 
+    /// Application datagrams from ICE, before DTLS/SRTP demultiplexing.
+    pub async fn take_mux_sample(&self) -> Option<crate::mux::MuxSample> {
+        self.internal
+            .lock()
+            .await
+            .mux
+            .as_ref()
+            .map(Mux::take_sample)
+    }
+
     /// Latest connectivity-check RTT estimate for the selected pair, if measured.
     pub async fn selected_pair_rtt(&self) -> Option<std::time::Duration> {
         self.gatherer

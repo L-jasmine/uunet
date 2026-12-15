@@ -56,6 +56,12 @@ pub struct AssociationInternal {
 
     // Congestion control parameters
     pub(crate) max_receive_buffer_size: u32,
+    pub(crate) last_advertised_rwnd: u32,
+    pub(crate) last_data_received: Option<Instant>,
+    pub(crate) data_payload_bytes: u64,
+    pub(crate) max_data_gap_ms: u64,
+    pub(crate) out_of_order_data: u64,
+    pub(crate) zero_window_sacks: u64,
     pub(crate) cwnd: u32,     // my congestion window size
     rwnd: u32,                // calculated peer's receiver windows size
     pub(crate) ssthresh: u32, // slow start threshold
@@ -92,7 +98,7 @@ pub struct AssociationInternal {
 
     pub(crate) stats: Arc<AssociationStats>,
     ack_state: AckState,
-    pub(crate) ack_mode: AckMode, // for testing
+    pub(crate) ack_mode: AckMode,
 }
 
 impl AssociationInternal {
@@ -178,6 +184,12 @@ impl AssociationInternal {
             use_forward_tsn: false,
 
             max_receive_buffer_size,
+            last_advertised_rwnd: max_receive_buffer_size,
+            last_data_received: None,
+            data_payload_bytes: 0,
+            max_data_gap_ms: 0,
+            out_of_order_data: 0,
+            zero_window_sacks: 0,
             cwnd,
             rwnd: 0,
             ssthresh: 0,
@@ -1181,6 +1193,12 @@ impl AssociationInternal {
             d.user_data.len()
         );
         self.stats.inc_datas();
+        self.data_payload_bytes = self.data_payload_bytes.saturating_add(d.user_data.len() as u64);
+        let now = Instant::now();
+        if let Some(previous) = self.last_data_received.replace(now) {
+            let gap = now.duration_since(previous).as_millis() as u64;
+            self.max_data_gap_ms = self.max_data_gap_ms.max(gap);
+        }
 
         let can_push = self.payload_queue.can_push(d, self.peer_last_tsn);
         let mut stream_handle_data = false;
@@ -1218,6 +1236,10 @@ impl AssociationInternal {
         let immediate_sack = d.immediate_sack;
 
         if stream_handle_data {
+            // Count accepted chunks above a TSN gap, not duplicates or drops.
+            if d.tsn != self.peer_last_tsn.wrapping_add(1) {
+                self.out_of_order_data = self.out_of_order_data.saturating_add(1);
+            }
             if let Some(s) = self.streams.get_mut(&d.stream_identifier) {
                 s.handle_data(d.clone()).await;
             }
@@ -1266,12 +1288,15 @@ impl AssociationInternal {
             );
         }
 
-        if (self.ack_state != AckState::Immediate
-            && !sack_immediately
-            && !has_packet_loss
-            && self.ack_mode == AckMode::Normal)
-            || self.ack_mode == AckMode::AlwaysDelay
-        {
+        let may_delay = match self.ack_mode {
+            AckMode::Normal | AckMode::Fast => {
+                self.ack_state != AckState::Immediate && !sack_immediately && !has_packet_loss
+            }
+            AckMode::NoDelay => false,
+            #[cfg(test)]
+            AckMode::AlwaysDelay => true,
+        };
+        if may_delay {
             if self.ack_state == AckState::Idle {
                 self.delayed_ack_triggered = true;
             } else {
@@ -2431,9 +2456,13 @@ impl AssociationInternal {
         gaps.truncate(entries);
         let mut duplicates = self.payload_queue.pop_duplicates();
         duplicates.truncate(entries.saturating_sub(gaps.len()));
+        self.last_advertised_rwnd = self.get_my_receiver_window_credit().await;
+        if self.last_advertised_rwnd == 0 {
+            self.zero_window_sacks = self.zero_window_sacks.saturating_add(1);
+        }
         ChunkSelectiveAck {
             cumulative_tsn_ack: self.peer_last_tsn,
-            advertised_receiver_window_credit: self.get_my_receiver_window_credit().await,
+            advertised_receiver_window_credit: self.last_advertised_rwnd,
             gap_ack_blocks: gaps,
             duplicate_tsn: duplicates,
         }
@@ -2448,19 +2477,34 @@ impl AssociationInternal {
         self.immediate_ack_triggered = false;
     }
 
+    pub(crate) fn set_ack_mode(&mut self, mode: AckMode) {
+        if self.ack_mode == mode {
+            return;
+        }
+        self.ack_mode = mode;
+        // Flush the old policy's outstanding ACK instead of resetting its deadline.
+        if self.ack_state == AckState::Delay {
+            self.request_immediate_ack();
+        }
+    }
+
+    fn request_immediate_ack(&mut self) {
+        self.ack_state = AckState::Immediate;
+        if let Some(ack_timer) = &mut self.ack_timer {
+            ack_timer.stop();
+        }
+        self.awake_write_loop();
+    }
+
     fn handle_chunk_end(&mut self) {
         if self.immediate_ack_triggered {
-            self.ack_state = AckState::Immediate;
-            if let Some(ack_timer) = &mut self.ack_timer {
-                ack_timer.stop();
-            }
-            self.awake_write_loop();
+            self.request_immediate_ack();
         } else if self.delayed_ack_triggered {
             // Will send delayed ack in the next ack timeout
             self.ack_state = AckState::Delay;
             if let Some(ack_timer) = &mut self.ack_timer {
                 ack_timer.interval =
-                    std::time::Duration::from_millis((self.rto_mgr.get_rto() / 2).min(50));
+                    std::time::Duration::from_millis((self.rto_mgr.get_rto() / 2).min(self.ack_mode.delay_limit_ms()));
                 ack_timer.start();
             }
         }
@@ -2584,6 +2628,25 @@ impl AssociationInternal {
 
     /// buffered_amount returns total amount (in bytes) of currently buffered user data.
     /// This is used only by testing.
+    /// Nonblocking observation of all receive streams. Missing is not zero.
+    pub(crate) fn reassembly_sample(&self) -> Option<(usize, usize)> {
+        let mut queued = 0;
+        let mut waiting = 0;
+        for stream in self.streams.values() {
+            let queue = stream.reassembly_queue.try_lock().ok()?;
+            let bytes = queue.get_num_bytes();
+            queued += bytes;
+            if bytes > 0 && !queue.is_readable() {
+                waiting += bytes;
+            }
+        }
+        Some((queued, waiting))
+    }
+
+    pub(crate) fn send_queue_bytes(&self) -> (usize, usize) {
+        (self.inflight_queue.get_num_bytes(), self.pending_queue.get_num_bytes())
+    }
+
     pub(crate) fn buffered_amount(&self) -> usize {
         self.pending_queue.get_num_bytes() + self.inflight_queue.get_num_bytes()
     }

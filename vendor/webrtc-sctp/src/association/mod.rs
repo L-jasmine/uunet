@@ -138,20 +138,34 @@ impl fmt::Display for RtxTimerId {
     }
 }
 
-/// ack mode (for testing)
-#[derive(Default, Debug, Copy, Clone, PartialEq)]
-pub(crate) enum AckMode {
+/// Per-association receiver SACK policy. Does not change the sender RTO.
+#[derive(Default, Debug, Copy, Clone, PartialEq, Eq)]
+pub enum AckMode {
     #[default]
     Normal,
+    Fast,
     NoDelay,
+    #[cfg(test)]
     AlwaysDelay,
+}
+
+impl AckMode {
+    pub fn delay_limit_ms(self) -> u64 {
+        match self {
+            Self::Fast => 10,
+            Self::NoDelay => 0,
+            _ => ACK_INTERVAL.as_millis() as u64,
+        }
+    }
 }
 
 impl fmt::Display for AckMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = match *self {
             AckMode::Normal => "Normal",
+            AckMode::Fast => "Fast",
             AckMode::NoDelay => "NoDelay",
+            #[cfg(test)]
             AckMode::AlwaysDelay => "AlwaysDelay",
         };
         write!(f, "{s}")
@@ -234,19 +248,61 @@ pub struct Association {
     pub(crate) association_internal: Arc<Mutex<AssociationInternal>>,
 }
 
-/// Local sender diagnostics. Counters are cumulative for this association.
+/// Local association counters; rwnd is the most recently advertised credit.
 #[derive(Clone, Copy, Debug)]
-pub struct SenderDiagnostics {
+pub struct TransportDiagnostics {
+    pub ack_mode: AckMode,
+    pub delayed_ack_expirations: u64,
+    pub srtt_ms: u64,
+    pub rto_ms: u64,
+    pub t3_interval_ms: u64,
+    pub unacked_bytes: usize,
+    pub pending_bytes: usize,
+    /// Maximum completed DATA gap since the last successful sample, including idle.
+    pub max_data_gap_ms: u64,
+    pub last_data_age_ms: Option<u64>,
+    pub advertised_rwnd: u32,
+    pub max_rwnd: u32,
+    pub zero_window_sacks: u64,
+    pub received_data: u64,
+    pub data_payload_bytes: u64,
+    pub sent_sacks: u64,
+    /// Total queued bytes, and subset on streams without a readable message.
+    pub reassembly: Option<(usize, usize)>,
+    pub out_of_order_data: u64,
     pub cwnd_bytes: u32,
     pub fast_retransmits: u64,
     pub t3_timeouts: u64,
 }
 
 impl Association {
+    /// Change receive policy without replacing streams or restarting ICE.
+    pub async fn set_ack_mode(&self, mode: AckMode) {
+        self.association_internal.lock().await.set_ack_mode(mode);
+    }
+
     /// Skip a sample rather than contending with the association's I/O loop.
-    pub fn sender_diagnostics(&self) -> Option<SenderDiagnostics> {
-        let state = self.association_internal.try_lock().ok()?;
-        Some(SenderDiagnostics {
+    pub fn transport_diagnostics(&self) -> Option<TransportDiagnostics> {
+        let mut state = self.association_internal.try_lock().ok()?;
+        let (unacked_bytes, pending_bytes) = state.send_queue_bytes();
+        Some(TransportDiagnostics {
+            ack_mode: state.ack_mode,
+            delayed_ack_expirations: state.stats.get_num_ack_timeouts(),
+            srtt_ms: state.rto_mgr.srtt,
+            rto_ms: state.rto_mgr.get_rto(),
+            t3_interval_ms: state.t3rtx.as_ref().map_or(0, |timer| timer.interval_ms()),
+            unacked_bytes,
+            pending_bytes,
+            max_data_gap_ms: std::mem::take(&mut state.max_data_gap_ms),
+            last_data_age_ms: state.last_data_received.map(|t| t.elapsed().as_millis() as u64),
+            advertised_rwnd: state.last_advertised_rwnd,
+            max_rwnd: state.max_receive_buffer_size,
+            zero_window_sacks: state.zero_window_sacks,
+            received_data: state.stats.get_num_datas(),
+            data_payload_bytes: state.data_payload_bytes,
+            sent_sacks: state.stats.sent_sacks.load(Ordering::Relaxed),
+            reassembly: state.reassembly_sample(),
+            out_of_order_data: state.out_of_order_data,
             cwnd_bytes: state.cwnd,
             fast_retransmits: state.stats.get_num_fast_retrans(),
             t3_timeouts: state.stats.get_num_t3timeouts(),
@@ -509,9 +565,10 @@ impl Association {
 
         'outer: while !done.load(Ordering::Relaxed) {
             //log::debug!("[{}] gather_outbound begin", name);
-            let (packets, continue_loop) = {
+            let (packets, continue_loop, stats) = {
                 let mut ai = association_internal.lock().await;
-                ai.gather_outbound().await
+                let (packets, more) = ai.gather_outbound().await;
+                (packets, more, Arc::clone(&ai.stats))
             };
             //log::debug!("[{}] gather_outbound done with {}", name, packets.len());
 
@@ -530,6 +587,7 @@ impl Association {
                 ) {
                     break 'outer;
                 }
+                let sacks = raw.chunks.iter().filter(|c| c.as_any().is::<ChunkSelectiveAck>()).count();
                 let mut buf = buffer
                     .take()
                     .unwrap_or_else(|| BytesMut::with_capacity(16 * 1024));
@@ -563,6 +621,9 @@ impl Association {
                             break 'outer;
                         } else {
                             bytes_sent.fetch_add(raw.len(), Ordering::SeqCst);
+                            if sacks != 0 {
+                                stats.sent_sacks.fetch_add(sacks as u64, Ordering::Relaxed);
+                            }
                         }
 
                         // Reuse allocation. Have to use options, since spawn blocking can't borrow, has to take ownership.

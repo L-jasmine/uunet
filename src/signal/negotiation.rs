@@ -109,6 +109,8 @@ pub(super) fn parse_remote_soac(
                 .and_then(Value::as_str)
                 .filter(|value| !value.is_empty())
                 .context("soac answer did not contain SDP")?;
+            let network_type = data.get("ice_network_type").and_then(Value::as_u64);
+            tracing::info!(answer = kind, ?network_type, "mapping SOAC answer");
             Ok(Some(RemoteSoac::Answer {
                 sdp: sdp.to_owned(),
                 restart_ice: kind == "restart_ice",

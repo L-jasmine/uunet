@@ -1,6 +1,9 @@
 #[cfg(test)]
 mod mux_test;
 
+mod diagnostics;
+pub use diagnostics::MuxSample;
+type Meter = std::sync::Mutex<diagnostics::Meter>;
 pub mod endpoint;
 pub mod mux_func;
 
@@ -39,6 +42,7 @@ pub struct Mux {
     id: Arc<AtomicUsize>,
     next_conn: Arc<dyn Conn + Send + Sync>,
     endpoints: Endpoints,
+    meter: Arc<Meter>,
     buffer_size: usize,
     closed_ch_tx: Option<mpsc::Sender<()>>,
 }
@@ -51,17 +55,23 @@ impl Mux {
             next_conn: Arc::clone(&config.conn),
             endpoints: Arc::new(Mutex::new(Some(HashMap::new()))),
             buffer_size: config.buffer_size,
+            meter: Arc::default(),
             closed_ch_tx: Some(closed_ch_tx),
         };
 
         let buffer_size = m.buffer_size;
         let next_conn = Arc::clone(&m.next_conn);
         let endpoints = Arc::clone(&m.endpoints);
+        let meter = m.meter.clone();
         tokio::spawn(async move {
-            Mux::read_loop(buffer_size, next_conn, closed_ch_rx, endpoints).await;
+            Mux::read_loop(buffer_size, next_conn, closed_ch_rx, endpoints, meter).await;
         });
 
         m
+    }
+
+    pub(crate) fn take_sample(&self) -> MuxSample {
+        self.meter.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     /// creates a new Endpoint
@@ -107,6 +117,7 @@ impl Mux {
         next_conn: Arc<dyn Conn + Send + Sync>,
         mut closed_ch_rx: mpsc::Receiver<()>,
         endpoints: Endpoints,
+        meter: Arc<Meter>,
     ) {
         let mut buf = vec![0u8; buffer_size];
         loop {
@@ -120,12 +131,22 @@ impl Mux {
                 // datagram is not a new packet to dispatch or stream EOF.
                 Ok((0, _)) => continue,
                 Ok(packet) => packet,
-                Err(Error::ErrBufferShort) => continue,
+                Err(Error::ErrBufferShort) => {
+                    meter
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .drop_packet();
+                    continue;
+                }
                 Err(err)
                     if err.downcast_ref::<dtls::Error>()
                         == Some(&dtls::Error::ErrBufferTooSmall) =>
                 {
-                    continue
+                    meter
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .drop_packet();
+                    continue;
                 }
                 Err(err) => {
                     log::debug!("mux: read loop ended: {err}");
@@ -133,7 +154,7 @@ impl Mux {
                 }
             };
 
-            if let Err(err) = Mux::dispatch(&buf[..n], received_at, &endpoints).await {
+            if let Err(err) = Mux::dispatch(&buf[..n], received_at, &endpoints, &meter).await {
                 log::error!("mux: ending readLoop dispatch error {err:?}");
                 break;
             }
@@ -146,7 +167,12 @@ impl Mux {
         }
     }
 
-    async fn dispatch(buf: &[u8], received_at: Instant, endpoints: &Endpoints) -> Result<()> {
+    async fn dispatch(
+        buf: &[u8],
+        received_at: Instant,
+        endpoints: &Endpoints,
+        meter: &Meter,
+    ) -> Result<()> {
         let mut endpoint = None;
 
         {
@@ -162,10 +188,19 @@ impl Mux {
             }
         }
 
+        meter.lock().unwrap_or_else(|e| e.into_inner()).observe(
+            received_at,
+            buf,
+            endpoint.is_some(),
+        );
         if let Some(ep) = endpoint {
             match ep.buffer.write_with_timestamp(buf, Some(received_at)).await {
                 // Expected when bytes are received faster than the endpoint can process them
                 Err(Error::ErrBufferFull) => {
+                    meter
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .drop_packet();
                     log::info!("mux: endpoint buffer is full, dropping packet")
                 }
                 // An endpoint can close after it was selected. This doesn't

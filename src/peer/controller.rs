@@ -29,6 +29,19 @@ use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirecti
 use webrtc::track::track_local::{TrackLocal, track_local_static_rtp::TrackLocalStaticRTP};
 
 const PB_CONNECT_MAX_ATTEMPTS: u32 = 30;
+use webrtc::data_channel::data_channel_state::RTCDataChannelState;
+
+fn echo_ready(connected: bool, state: RTCDataChannelState) -> bool {
+    connected && state == RTCDataChannelState::Open
+}
+
+#[test]
+fn handshake_requires_both_peer_and_control_channel() {
+    assert!(!echo_ready(false, RTCDataChannelState::Open));
+    assert!(!echo_ready(true, RTCDataChannelState::Connecting));
+    assert!(!echo_ready(true, RTCDataChannelState::Closed));
+    assert!(echo_ready(true, RTCDataChannelState::Open));
+}
 
 /// 官方五通道优先级(omarchyuu channels.rs:559)。
 fn official_data_channel_init(
@@ -55,7 +68,7 @@ pub(crate) struct ControllerPeer {
     connected: Arc<AtomicBool>,
     handshake_connected: Arc<AtomicBool>,
     transport: Arc<forward::Transport>,
-    #[allow(dead_code)]
+    echo_sent: Arc<AtomicU32>,
     control: Arc<RTCDataChannel>,
     remote_ice: AsyncMutex<RemoteIce>,
 }
@@ -190,6 +203,7 @@ impl ControllerPeer {
             connected,
             handshake_connected: handshake_connected.clone(),
             transport: transport.clone(),
+            echo_sent: attempts.clone(),
             control: control.clone(),
             remote_ice: AsyncMutex::new(RemoteIce::default()),
         };
@@ -219,6 +233,7 @@ impl ControllerPeer {
         let worker_cancel = cancel.clone();
         let worker_attempts = attempts.clone();
         let worker_target = Arc::downgrade(control);
+        let peer_connected = self.connected.clone();
         tokio::spawn(async move {
             let mut timer = tokio::time::interval(std::time::Duration::from_millis(500));
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -226,21 +241,31 @@ impl ControllerPeer {
                 if worker_cancel.is_cancelled() || worker_connected.load(Ordering::Acquire) {
                     return;
                 }
-                if worker_attempts.load(Ordering::Acquire) >= PB_CONNECT_MAX_ATTEMPTS {
-                    tracing::warn!("controller PB handshake timed out");
-                    return;
+                tokio::select! {
+                    _ = worker_cancel.cancelled() => return,
+                    _ = timer.tick() => {}
                 }
-                timer.tick().await;
                 if worker_connected.load(Ordering::Acquire) {
                     return;
                 }
-                let attempt = worker_attempts.fetch_add(1, Ordering::AcqRel) + 1;
                 let Some(channel) = worker_target.upgrade() else {
                     return;
                 };
+                if !echo_ready(
+                    peer_connected.load(Ordering::Acquire),
+                    channel.ready_state(),
+                ) {
+                    continue;
+                }
+                let attempt = worker_attempts.load(Ordering::Acquire) + 1;
+                if attempt > PB_CONNECT_MAX_ATTEMPTS {
+                    // The last response may still arrive before the session deadline.
+                    return;
+                }
                 let bytes = pb::bare_echo_request();
                 match channel.send(&bytes::Bytes::from(bytes)).await {
                     Ok(_) => {
+                        worker_attempts.store(attempt, Ordering::Release);
                         tracing::debug!(attempt, "controller sent official protobuf ECHO_REQUEST")
                     }
                     Err(error) => {
@@ -478,6 +503,35 @@ impl ControllerPeer {
 
     pub(crate) fn handshake_connected(&self) -> bool {
         self.handshake_connected.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn wait_forwarding(&self) -> Result<()> {
+        let wait = async {
+            while !self.handshake_connected() || !self.file_ready() {
+                anyhow::ensure!(!self.ended(), "握手完成前连接已关闭");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Ok(())
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+            .await
+            .map_err(|_| {
+                let control = self.control.ready_state();
+                let file = self.file_ready();
+                let pb = self.handshake_connected();
+                let sent = self.echo_sent.load(Ordering::Acquire);
+                let stage = if !self.connected() {
+                    "WebRTC 连接中断"
+                } else if !pb && !echo_ready(true, control) {
+                    "CONTROL 通道未打开"
+                } else if !pb {
+                    "PB 握手超时"
+                } else {
+                    "FILE 通道未打开"
+                };
+                tracing::warn!(stage, ?control, file, pb, sent, "mapping handshake timeout");
+                anyhow::anyhow!("{stage}（30 秒，已发 ECHO {sent} 次）")
+            })?
     }
 
     pub(crate) fn file_ready(&self) -> bool {

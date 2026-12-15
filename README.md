@@ -70,11 +70,21 @@ Keys inside the TUI are shown at the bottom of each page:
 
 ### Comparing routes
 
-`c` uses the last successful per-device choice. New devices use smart selection: connect with the server defaults first, then try one TLS restart only on an actual cross-border relay when both rights are verified, automatic switching is not disabled and TURNS is available. Domestic and direct routes are left alone. If account rights cannot be verified, automatic mode can still connect without an entitlement snapshot. Press `r`, choose with ↑/↓ and press Enter to connect or restart ICE on the current session. Esc returns to the rules. Automatic mode honors server-forced relay. Manual relay requires verified access. Ordinary relay allows TURN and TURNS; TLS relay only uses server-provided `turns:` URLs. TLS does not guarantee a faster or different server.
+`c` uses the last successful per-device choice. New devices use smart selection: connect with the server defaults first, then try one TLS restart only on an actual cross-border relay when both rights are verified, automatic switching is not disabled and TURNS is available. Domestic and direct routes are left alone. If account rights cannot be verified, automatic mode can still connect without an entitlement snapshot. Press `r`, choose with ↑/↓ and press Enter to connect or restart ICE on the current session. Esc returns to the rules. All modes honor forced relay. Official default follows signaling policy without uunet’s proactive TLS upgrade. Manual relay requires verified access. Ordinary relay allows TURN and TURNS. UDP relay only uses provided `turn:` UDP URLs (UDP is the default when transport is omitted); it fails rather than silently switching protocols. TLS relay only uses server-provided `turns:` URLs. TLS does not guarantee a faster or different server.
+
+Press `Tab` in network controls for the receive pipeline. TLS supports live renegotiation. For ordinary relay, UDP-only or restoring defaults in forced relay rooms, press `c` to disconnect, wait for the session to close and press Enter to reconnect. This ends active TCP transfers. Upstream answerers interpret ICE restart type 1 as TLS, not UDP-only.
 
 Allow at least five seconds between requests. The panel shows the actual local relay protocol, ICE generation and local SCTP sender counters, not the remote download retransmission rate. Switching can interrupt TCP streams. If unconfirmed after 15 seconds, check the selected route or disconnect with `c` and reconnect via the panel. Reconnects use the last confirmed manual choice. If TLS startup fails or a connection drops during the upgrade, the next retry uses server defaults. Automatic upgrades and temporary fallback never overwrite the preference.
 
-The mapping header shows the room's cross-border flag, ICE candidate types (`relay` on either side indicates a relay), ICE RTT, and aggregate TCP payload rates in B/s, KiB/s or MiB/s from the controller's perspective. Compare the same file, direction and target. Filter logs for `mapping rights`, `mapping route policy` and `mapping sample`; do not share raw logs or session files.
+The mapping header shows the room's cross-border flag, ICE candidate types (`relay` on either side indicates a relay), ICE RTT, and aggregate TCP payload rates in B/s, KiB/s or MiB/s from the controller's perspective. Compare the same file, direction and target. Filter logs for `mapping selected transport`, `mapping sample`, `mapping SCTP` and `mapping handshake timeout`; do not share raw logs or session files.
+
+The `r` panel shows both relay protocols when known. Fingerprints identify relay candidate IPs within this process only, not physical servers. The idle baseline uses the minimum of the last 30 idle RTT samples after two quiet intervals, reset on route changes. Jitter smooths absolute successive RTT differences. Session averages include idle time; peaks use roughly one-second samples. Local write times include scheduling delays. SCTP receive credit is the last advertised window; chunks received above a TSN gap are not a packet loss rate.
+
+**Experimental SCTP ACK comparison:** after connecting, press `r`, then `a` in network controls to cycle normal (up to 50 ms), fast (up to 10 ms), immediate and back to normal. This only changes local receive acknowledgements for the current association. It does not restart ICE or persist across connections. Immediate ACK may increase upstream traffic. Compare roughly 60 seconds per mode during the same continuous download. Filter logs for `mapping ACK policy applied` and `mapping layers`. Outside network controls `a` still adds a rule.
+
+SCTP diagnostics show local SRTT, estimated RTO, the armed T3 interval including backoff (not a countdown), unacknowledged and queued payload bytes. DATA gaps include all channels and idle time and are not a loss measurement. The panel updates approximately every second; `mapping SCTP` logs summarize maximum completed gaps and sampled queue peaks over roughly ten seconds. Check both endpoints: UDP-only applies locally, not necessarily to the remote peer.
+
+During transfers `mapping layers` compares ICE, decrypted DTLS, SCTP DATA, FILE messages and TCP mapping payloads about once per second. These stages include different channels and overhead; byte differences are not packet loss. Size buckets in bytes: ≤4096, 4097–65535, 65536, 65537–65664, larger. `mapping mux` counts unmatched packets and buffer drops before and after decryption. Pipeline counters do not record HTTP content.
 
 ### Configuration files
 
@@ -83,7 +93,7 @@ The mapping header shows the room's cross-border flag, ICE candidate types (`rel
 | `~/.config/uunet/identity.json` | local device identity (`client_id`, server-issued `device_id`) |
 | `~/.config/uunet/session.json` | login token (chmod 600, written after QR login) |
 | `~/.config/uunet/host.json` | dial whitelist for the controlled side |
-| `~/.config/uunet/routes/<device>.json` | per-device network preference (auto / relay / tls) |
+| `~/.config/uunet/routes/<device>.json` | per-device network preference (auto / official / relay / udp / tls) |
 | `~/.config/uunet/rules/<device>.json` | per-device port-mapping rules |
 | `~/.uunet/logs/` | rolling log files |
 

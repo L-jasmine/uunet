@@ -459,15 +459,8 @@ fn restart_policy(
 ) -> Result<(Vec<RTCIceServer>, bool)> {
     anyhow::ensure!(kind <= 3, "未知 ICE 网络类型");
     let mut servers = original.to_vec();
-    if kind == 1 {
-        for server in &mut servers {
-            server.urls.retain(|url| {
-                url.split_once(':')
-                    .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("turns"))
-            });
-        }
-        servers.retain(|server| !server.urls.is_empty());
-        anyhow::ensure!(!servers.is_empty(), "会话未提供 TURNS 服务器");
+    if forced || kind <= 1 {
+        crate::network::filter_relay_servers(&mut servers, kind == 1)?;
     }
     Ok((servers, forced || kind <= 1))
 }

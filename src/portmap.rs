@@ -53,6 +53,7 @@ pub fn PortMap(props: &mut PortMapProps, mut hooks: Hooks) -> impl Into<AnyEleme
     #[allow(unused_mut)]
     let mut session_status = hooks.use_state(|| String::new());
     let mut network_open = hooks.use_state(|| false);
+    let mut layers_open = hooks.use_state(|| false);
     let mut network_index = hooks.use_state(|| 0usize);
     let mut network_error = hooks.use_state(String::new);
     let network_view = hooks.use_state(NetworkView::default);
@@ -128,7 +129,22 @@ pub fn PortMap(props: &mut PortMapProps, mut hooks: Hooks) -> impl Into<AnyEleme
         if network_open.get() {
             let index = network_index.get();
             match key.code {
+                KeyCode::Tab => layers_open.set(!layers_open.get()),
+                KeyCode::Esc if layers_open.get() => layers_open.set(false),
                 KeyCode::Esc | KeyCode::Char('r') => network_open.set(false),
+                _ if layers_open.get() => {}
+                KeyCode::Char('a') => {
+                    if let Some(handle) = controller::mapping_status(&device_id_for_form).network {
+                        handle.cycle_ack();
+                        network_error.set(String::new());
+                    } else {
+                        network_error.set("请先连接设备，再切换 ACK 模式".into());
+                    }
+                }
+                KeyCode::Char('c') => {
+                    controller::disconnect(&device_id_for_form);
+                    network_error.set(String::new());
+                }
                 KeyCode::Up => network_index.set(index.saturating_sub(1)),
                 KeyCode::Down => network_index.set((index + 1).min(Mode::ALL.len() - 1)),
                 KeyCode::Enter => {
@@ -198,6 +214,7 @@ pub fn PortMap(props: &mut PortMapProps, mut hooks: Hooks) -> impl Into<AnyEleme
                     .unwrap_or_else(|| controller::preferred_mode(&device_id_for_form));
                 network_index.set(Mode::ALL.iter().position(|m| *m == preferred).unwrap_or(0));
                 network_error.set(String::new());
+                layers_open.set(false);
                 network_open.set(true);
                 EventResult::Consumed
             }
@@ -256,8 +273,10 @@ pub fn PortMap(props: &mut PortMapProps, mut hooks: Hooks) -> impl Into<AnyEleme
     let show_form = form_open.get();
     let session_text = session_status.read().clone();
     let show_network = network_open.get();
+    let show_layers = layers_open.get();
     let panel = NetworkWidget {
         view: network_view.read().clone(),
+        layers: show_layers,
         index: network_index.get(),
         error: network_error.read().clone(),
     };
@@ -329,7 +348,11 @@ pub fn PortMap(props: &mut PortMapProps, mut hooks: Hooks) -> impl Into<AnyEleme
         }
         element!(View(height: Constraint::Length(1)) {
             if show_network {
-                widget(Paragraph::new(" ↑/↓ 选择   Enter 建连/切换   Esc 返回".cyan()))
+                if show_layers {
+                    widget(Paragraph::new(" Tab / Esc 返回线路选择".cyan()))
+                } else {
+                    widget(Paragraph::new(" a 切换ACK  ↑/↓ 线路  Enter 确认  c 断开  Tab 诊断  Esc 返回".cyan()))
+                }
             } else {
                 widget(HelpWidget)
             }
@@ -697,6 +720,7 @@ impl Widget for FormWidget {
 #[derive(Clone)]
 struct NetworkWidget {
     view: NetworkView,
+    layers: bool,
     index: usize,
     error: String,
 }
@@ -704,15 +728,43 @@ struct NetworkWidget {
 impl Widget for NetworkWidget {
     fn render(self, area: Rect, buf: &mut ratatui_kit::ratatui::buffer::Buffer) {
         let view = self.view;
+        if self.layers {
+            let lines = if view.layers.is_empty() {
+                vec![Line::from(" 请先连接设备，等待采样")]
+            } else {
+                view.layers
+                    .into_iter()
+                    .map(|line| Line::from(format!(" {line}")))
+                    .collect()
+            };
+            Paragraph::new(lines)
+                .block(Block::bordered().title(" 接收分层诊断 · 主控视角 "))
+                .render(area, buf);
+            return;
+        }
         let mut lines = Vec::new();
-        for (i, label) in [
-            "智能选路（跨境中转优先 TLS）",
-            "普通中转（允许 TURN / TURNS）",
-            "TLS 中转（仅 TURNS）",
-        ]
-        .iter()
-        .enumerate()
-        {
+        if !view.policy.is_empty() {
+            use webrtc::sctp::association::AckMode;
+            let label = match view.ack {
+                AckMode::Normal => "默认 50ms",
+                AckMode::Fast => "快速 10ms",
+                AckMode::NoDelay => "立即确认",
+            };
+            let status = if view.ack_pending {
+                "切换中…"
+            } else {
+                "a 切换 · 仅本次会话"
+            };
+            lines.push(Line::from(format!(" SCTP ACK：{label}  {status}")).green());
+        }
+        for (i, mode) in Mode::ALL.iter().enumerate() {
+            let label = match mode {
+                Mode::Auto => "智能选路（跨境中转优先 TLS）",
+                Mode::Official => "官方默认（不主动升级 TLS）",
+                Mode::Relay => "普通中转（允许 TURN / TURNS）",
+                Mode::Udp => "UDP 中转（本端仅 TURN/UDP）",
+                Mode::Tls => "TLS 中转（本端仅 TURNS）",
+            };
             lines.push(if i == self.index {
                 Line::from(format!(" > {label}")).cyan().bold()
             } else {
@@ -727,7 +779,18 @@ impl Widget for NetworkWidget {
             view.notice
         };
         lines.push(Line::from(format!(" {notice}")).yellow());
-        for row in [view.route, view.options, view.sctp, view.reports] {
+        for row in [
+            view.route,
+            view.options,
+            view.endpoints,
+            view.quality,
+            view.rates,
+            view.timers,
+            view.queues,
+            view.receiver,
+            view.sctp,
+            view.reports,
+        ] {
             if !row.is_empty() {
                 lines.push(Line::from(format!(" {row}")));
             }
@@ -762,7 +825,7 @@ mod tests {
 
     #[test]
     fn narrow_panel_distinguishes_selected_mode_from_actual_transport() {
-        let area = Rect::new(0, 0, 40, 10);
+        let area = Rect::new(0, 0, 40, 12);
         let mut buf = ratatui_kit::ratatui::buffer::Buffer::empty(area);
         NetworkWidget {
             view: NetworkView {
@@ -771,7 +834,8 @@ mod tests {
                 notice: "等待信令处理…".into(),
                 ..Default::default()
             },
-            index: 2,
+            index: 4,
+            layers: false,
             error: String::new(),
         }
         .render(area, &mut buf);
@@ -780,9 +844,33 @@ mod tests {
                 .map(|x| buf[(x, y)].symbol())
                 .collect::<String>()
         };
-        assert!(row(3).contains("> TLS"));
-        assert!(row(5).contains("TURN/UDP"));
-        assert!(row(6).contains("TURNS 1"));
+        assert!(row(4).contains("UDP"));
+        assert!(row(5).contains("> TLS"));
+        assert!(row(7).contains("TURN/UDP"));
+        assert!(row(8).contains("TURNS 1"));
+    }
+
+    #[test]
+    fn diagnostics_tab_shows_layers_instead_of_route_picker() {
+        let area = Rect::new(0, 0, 50, 12);
+        let mut buf = ratatui_kit::ratatui::buffer::Buffer::empty(area);
+        NetworkWidget {
+            view: NetworkView {
+                layers: vec!["ICE 12 KiB/s".into(), "FILE 4 KiB/s".into()],
+                ..Default::default()
+            },
+            layers: true,
+            index: 0,
+            error: String::new(),
+        }
+        .render(area, &mut buf);
+        let row = |y: u16| {
+            (0..area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        };
+        assert!(row(1).contains("ICE 12"));
+        assert!(row(2).contains("FILE 4"));
     }
 
     #[test]

@@ -503,9 +503,23 @@ impl RTCSctpTransport {
         Err(Error::ErrMaxDataChannelID)
     }
 
-    /// Local SCTP sender only; these counters do not describe the remote sender.
-    pub async fn sender_diagnostics(&self) -> Option<sctp::association::SenderDiagnostics> {
-        self.association().await?.sender_diagnostics()
+    /// Plaintext datagrams after DTLS, before SCTP / mixed-KCP demultiplexing.
+    pub async fn take_mux_sample(&self) -> Option<crate::mux::MuxSample> {
+        self.data_mux.lock().await.as_ref().map(Mux::take_sample)
+    }
+
+    /// Change only this live association's DATA acknowledgement policy.
+    pub async fn set_ack_mode(&self, mode: sctp::association::AckMode) -> bool {
+        let Some(association) = self.association().await else {
+            return false;
+        };
+        association.set_ack_mode(mode).await;
+        true
+    }
+
+    /// Local association only; retransmission counters do not describe the remote sender.
+    pub async fn transport_diagnostics(&self) -> Option<sctp::association::TransportDiagnostics> {
+        self.association().await?.transport_diagnostics()
     }
 
     pub(crate) async fn association(&self) -> Option<Arc<Association>> {

@@ -96,7 +96,11 @@ fn protocol_version() -> i32 {
     1
 }
 
+mod receive_stats;
+pub(crate) use receive_stats::ReceiveStats;
+
 pub(crate) struct Transport {
+    receive_stats: Mutex<ReceiveStats>,
     channel: Mutex<Weak<RTCDataChannel>>,
     routes: Mutex<HashMap<(u64, u64), Route>>,
     changed: Notify,
@@ -107,6 +111,7 @@ pub(crate) struct Transport {
 impl Default for Transport {
     fn default() -> Self {
         Self {
+            receive_stats: Mutex::default(),
             channel: Mutex::new(Weak::new()),
             routes: Mutex::default(),
             changed: Notify::new(),
@@ -160,12 +165,21 @@ impl Transport {
         .await
         .context("端口转发数据通道未就绪")
     }
+    pub(crate) fn take_receive_stats(&self) -> ReceiveStats {
+        lock(&self.receive_stats).take()
+    }
     pub(crate) fn receive(&self, bytes: &[u8]) -> Result<()> {
+        lock(&self.receive_stats).file.record(bytes.len());
         ensure!(bytes.len() < WIRE_LIMIT, "端口转发消息过大");
         let Some(frame) = crate::pb::decode_port_mapping(bytes)? else {
             return Ok(());
         };
         let frame = Frame::decode(frame.as_slice()).context("无效端口转发消息")?;
+        if frame.kind == 2 {
+            lock(&self.receive_stats)
+                .payload
+                .record(frame.payload.len());
+        }
         self.deliver(frame)
     }
     pub(crate) fn deliver(&self, frame: Frame) -> Result<()> {
@@ -401,8 +415,14 @@ impl Transport {
                         if message.frame.kind==1 {return Ok(());}
                         ensure!(message.frame.kind==2 || message.frame.kind==4,"端口转发收到重复握手");
                         if message.frame.kind==2 {
-                            writer.write_all(&message.frame.payload).await?;
-                            lock(&stats).received+=message.frame.payload.len() as u64;
+                            let started = std::time::Instant::now();
+                            lock(&stats).writing.insert(stream, started);
+                            let result = writer.write_all(&message.frame.payload).await;
+                            let mut state = lock(&stats);
+                            state.writing.remove(&stream);
+                            state.slowest_write = state.slowest_write.max(started.elapsed());
+                            result?;
+                            state.received += message.frame.payload.len() as u64;
                         }
                     }
                     Ok::<_,anyhow::Error>(())
@@ -410,6 +430,7 @@ impl Transport {
                 tokio::select!{result=read=>result,result=write=>result}
             }=>result
         };
+        lock(&stats).writing.remove(&stream);
         lock(&self.routes).remove(&(rule.id, stream));
         // Best effort FIN is bounded independently so stopping a rule always joins.
         if !remote_fin.load(Ordering::Acquire) {
@@ -481,6 +502,8 @@ pub(crate) struct RuleStatus {
     pub probe: ProbeStatus,
     pub total_sent: u64,
     pub total_received: u64,
+    pub writing: HashMap<u64, std::time::Instant>,
+    pub slowest_write: Duration,
     pub send_rate: f64,
     pub receive_rate: f64,
 }

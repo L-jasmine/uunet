@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 pub(crate) struct AssociationStats {
     n_datas: AtomicU64,
     n_sacks: AtomicU64,
+    pub(crate) sent_sacks: AtomicU64,
     n_t3timeouts: AtomicU64,
     n_ack_timeouts: AtomicU64,
     n_fast_retrans: AtomicU64,
@@ -54,6 +55,7 @@ impl AssociationStats {
     pub(crate) fn reset(&self) {
         self.n_datas.store(0, Ordering::SeqCst);
         self.n_sacks.store(0, Ordering::SeqCst);
+        self.sent_sacks.store(0, Ordering::Relaxed);
         self.n_t3timeouts.store(0, Ordering::SeqCst);
         self.n_ack_timeouts.store(0, Ordering::SeqCst);
         self.n_fast_retrans.store(0, Ordering::SeqCst);

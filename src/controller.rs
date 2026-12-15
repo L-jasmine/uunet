@@ -290,7 +290,7 @@ async fn run_session(
         })
         .ok();
     let allowed = |name| rights.as_ref().and_then(|r| r.enabled(name));
-    let request_relay = plan.mode != Mode::Auto;
+    let request_relay = plan.mode.requires_relay();
     let relay_right = allowed("relay_connection");
     tracing::info!(tier, verified = rights.is_some(), international = ?allowed("international_connect"), relay = ?relay_right, request_relay, "mapping rights");
     let room = match client.join_device(device_id, false).await {
@@ -315,9 +315,27 @@ async fn run_session(
     let mut signal_session =
         SignalSession::connect_observed(room, SignalRole::Controller, &cancel, None).await?;
 
-    let info = signal_session.start_control(frames).await?;
+    let control = tokio::select! {
+        result = signal_session.start_control(frames) => result,
+        _ = cancel.cancelled() => Err(anyhow!("连接已取消")),
+    };
+    let info = match control {
+        Ok(info) => info,
+        Err(error) => {
+            let _ = signal_session.close().await;
+            return Err(error);
+        }
+    };
     // A stored preference is not authorization. Re-check each room, and use
     // the server's ordinary policy if a preferred route isn't available.
+    // A UDP-only comparison must never silently become a TLS run.
+    if plan.mode == Mode::Udp && (relay_right != Some(true) || plan.mode.servers(&info).is_err()) {
+        let _ = signal_session.close().await;
+        return Err(NonRetryable(anyhow!(
+            "UDP 中转不可用：请确认中转权益和 TURN/UDP 地址，按 r 选择其他策略"
+        ))
+        .into());
+    }
     let fallback = plan.fallback
         || (request_relay && (relay_right != Some(true) || plan.mode.servers(&info).is_err()));
     let mode = if fallback { Mode::Auto } else { plan.mode };
@@ -346,31 +364,41 @@ async fn run_session(
     let session_cancel = cancel.child_token();
     let (peer, mut candidates) = ControllerPeer::new(
         servers,
-        info.force_relay || mode != Mode::Auto,
+        info.force_relay || mode.requires_relay(),
         session_cancel.clone(),
     )
     .await?;
-    let setup = async {
-        signal_session
-            .negotiate(&info, &peer, &mut candidates)
-            .await?;
-        tokio::time::timeout(std::time::Duration::from_secs(15), async {
-            while !peer.file_ready() || !peer.handshake_connected() {
-                anyhow::ensure!(!peer.ended(), "握手完成前连接已关闭");
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|_| anyhow!("转发通道或握手未在 15 秒内就绪"))?
-    };
     let ready: Result<()> = tokio::select! {
-        result = setup => result,
+        result = signal_session.negotiate(&info, &peer, &mut candidates) => result,
         _ = cancel.cancelled() => Err(anyhow!("连接已取消")),
     };
     if let Err(error) = ready {
         let _ = peer.close().await;
         let _ = signal_session.close().await;
+        return Err(error);
+    }
+    // Continue trickling ICE and answering pings while DCEP and PB settle.
+    let keep_alive_shutdown = tokio::sync::oneshot::channel();
+    let alive = signal_session.keep_alive_controller(
+        keep_alive_shutdown.1,
+        &peer,
+        candidates,
+        info,
+        network,
+    );
+    tokio::pin!(alive);
+    let ready = tokio::select! {
+        result = peer.wait_forwarding() => result,
+        _ = cancel.cancelled() => Err(anyhow!("连接已取消")),
+        result = &mut alive => {
+            let _ = peer.close().await;
+            return result.and(Err(anyhow!("握手完成前信令已断开")));
+        }
+    };
+    if let Err(error) = ready {
+        let _ = keep_alive_shutdown.0.send(());
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut alive).await;
+        let _ = peer.close().await;
         return Err(error);
     }
     tracing::info!(target = %device_id, "controller forwarding ready");
@@ -398,15 +426,6 @@ async fn run_session(
         Some(false) => "境内",
         None => "区域未知",
     };
-    let keep_alive_shutdown = tokio::sync::oneshot::channel();
-    let alive = signal_session.keep_alive_controller(
-        keep_alive_shutdown.1,
-        &peer,
-        candidates,
-        info,
-        network,
-    );
-    tokio::pin!(alive);
     let outcome = loop {
         if let Some(choice) = handle.take_choice() {
             plan.remember(device_id, choice);
@@ -456,6 +475,7 @@ async fn run_session(
         metrics
             .sample(
                 dtls.ice_transport(),
+                &handle,
                 listeners.values().map(|(_, _, status)| status),
             )
             .await;
