@@ -789,7 +789,7 @@ impl Widget for NetworkWidget {
             view.queues,
             view.receiver,
             view.sctp,
-            view.reports,
+            format!("权益同步：{}  {}", view.entitlement_sync, view.reports),
         ] {
             if !row.is_empty() {
                 lines.push(Line::from(format!(" {row}")));

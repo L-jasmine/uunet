@@ -6,6 +6,9 @@
 
 pub(crate) mod controller;
 pub(crate) mod handshake;
+pub(crate) mod rights;
+mod rtcp_timing;
+mod warmup;
 
 #[allow(unused_imports)]
 use crate::kcp::{ControlReceiver, UuKcpControl};

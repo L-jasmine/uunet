@@ -122,6 +122,42 @@ fn cancels() -> &'static Mutex<HashMap<String, CancellationToken>> {
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+static SCREEN_WARMUP: OnceLock<ScreenMode> = OnceLock::new();
+
+#[derive(Clone, Copy, PartialEq)]
+enum ScreenMode {
+    Timed,
+    Continuous,
+}
+
+pub(crate) fn enable_screen_warmup(continuous: bool) {
+    let _ = SCREEN_WARMUP.set(if continuous {
+        ScreenMode::Continuous
+    } else {
+        ScreenMode::Timed
+    });
+    tracing::info!(
+        continuous,
+        "screen warmup enabled for manual mapping connections only"
+    );
+}
+
+/// Give live sessions a chance to send the stop request before Tokio exits.
+pub(crate) async fn shutdown_warmups() {
+    if SCREEN_WARMUP.get().is_none() {
+        return;
+    }
+    for token in cancels().lock().unwrap().values() {
+        token.cancel();
+    }
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !cancels().lock().unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+}
+
 /// 启动某设备的映射会话(已在运行则忽略)。
 pub fn connect(device_id: &str, mode: Mode) -> Result<()> {
     if crate::backend::mock_mode() {
@@ -151,7 +187,9 @@ pub fn connect(device_id: &str, mode: Mode) -> Result<()> {
                     ..Default::default()
                 },
             );
-            let outcome = run_session(&device, cancel.clone(), &mut plan).await;
+            // Never reactivate capture on an unattended reconnect.
+            let warmup = SCREEN_WARMUP.get().copied().filter(|_| attempt == 0);
+            let outcome = run_session(&device, cancel.clone(), &mut plan, warmup).await;
 
             // 用户主动断开,或会话无错结束:不重试。
             if cancel.is_cancelled() || outcome.is_ok() {
@@ -249,6 +287,7 @@ async fn run_session(
     device_id: &str,
     cancel: CancellationToken,
     plan: &mut preference::Plan,
+    warmup: Option<ScreenMode>,
 ) -> Result<()> {
     let stored = match session::load() {
         Ok(Some(stored)) => stored,
@@ -342,7 +381,8 @@ async fn run_session(
     if fallback {
         tracing::warn!(preferred=?plan.mode, "mapping fallback to server defaults");
     }
-    let mut network = network::Session::new(&info, mode, rights);
+    let rights = rights.map(std::sync::Arc::new);
+    let mut network = network::Session::new(&info, mode, rights.clone());
     network.configure_smart(&info, international, fallback);
     let handle = network.handle.clone();
     tracing::info!(
@@ -365,6 +405,7 @@ async fn run_session(
     let (peer, mut candidates) = ControllerPeer::new(
         servers,
         info.force_relay || mode.requires_relay(),
+        warmup.is_some(),
         session_cancel.clone(),
     )
     .await?;
@@ -401,6 +442,58 @@ async fn run_session(
         let _ = peer.close().await;
         return Err(error);
     }
+    let version = crate::backend::uu::cached_version(device_id);
+    let supported = version
+        .as_ref()
+        .is_some_and(|(platform, v)| crate::peer::rights::supported(*platform, v));
+    tracing::info!(supported,platform=?version.as_ref().map(|v|v.0),"mapping entitlement sync compatibility");
+    let (tx, first) = tokio::sync::oneshot::channel();
+    let capture_limits = rights.as_ref().and_then(|r| r.capture_limits());
+    let sync = peer.rights.clone();
+    let updates = handle.clone();
+    let worker = session_cancel.child_token();
+    let _stop_updates = worker.clone().drop_guard();
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            _=worker.cancelled()=>{},
+            _=sync.run(client,rights,updates,Some(tx),supported)=>{},
+        }
+    });
+    // Keep consuming signaling while waiting; missing ACKs must not block forwarding.
+    tokio::select! {
+        _=session_cancel.cancelled()=>{let _=peer.close().await;return Err(anyhow!("权益同步期间连接已结束"));},
+        result=&mut alive=>{let _=peer.close().await;return result.and(Err(anyhow!("权益同步期间信令已断开")));},
+        _=tokio::time::timeout(std::time::Duration::from_secs(2),first)=>{},
+    }
+    if let Some(screen) = &peer.warmup {
+        set_status(
+            device_id,
+            MappingStatus {
+                state: "屏幕预热：等待远端显示器和轨道确认…".into(),
+                ..Default::default()
+            },
+        );
+        let result = tokio::select! {
+            biased;
+            _=session_cancel.cancelled()=>{
+                let _=peer.close().await;
+                return Err(anyhow!("预热期间连接已结束"));
+            },
+            result=&mut alive=>{
+                let _=peer.close().await;
+                return result.and(Err(anyhow!("预热期间信令已断开")));
+            },
+            result=screen.start(warmup == Some(ScreenMode::Continuous),capture_limits)=>result,
+        };
+        if let Err(error) = result {
+            tracing::warn!(%error,"screen warmup skipped; using mapping only");
+            if screen.stop().await.is_err() {
+                let _ = peer.close().await;
+                return Err(NonRetryable(anyhow!("无法确认屏幕请求状态，已关闭会话")).into());
+            }
+        }
+    }
     tracing::info!(target = %device_id, "controller forwarding ready");
     plan.fallback = false;
     if !fallback {
@@ -427,6 +520,12 @@ async fn run_session(
         None => "区域未知",
     };
     let outcome = loop {
+        let deadline = peer.warmup.as_ref().and_then(|screen| screen.deadline());
+        let warmup_status = peer
+            .warmup
+            .as_ref()
+            .map(|screen| screen.status())
+            .unwrap_or_default();
         if let Some(choice) = handle.take_choice() {
             plan.remember(device_id, choice);
         }
@@ -490,7 +589,7 @@ async fn run_session(
             device_id,
             MappingStatus {
                 state: format!(
-                    "{tier} {region} {} 监听{listening} {}",
+                    "{warmup_status}{tier} {region} {} 监听{listening} {}",
                     handle.snapshot().policy,
                     metrics.line
                 ),
@@ -499,7 +598,15 @@ async fn run_session(
             },
         );
         tokio::select! {
+            biased;
+            _ = async {if let Some(at)=deadline {tokio::time::sleep_until(at).await} else {std::future::pending::<()>().await}} => {
+                if let Some(screen)=&peer.warmup && let Err(error)=screen.stop().await {
+                    tracing::warn!(%error,"screen warmup: stop failed; closing session");
+                    break Err(NonRetryable(anyhow!("屏幕停止请求失败，已断开会话")).into());
+                }
+            }
             _ = session_cancel.cancelled() => {
+                if let Some(screen)=&peer.warmup {let _ = screen.stop().await;}
                 let _ = keep_alive_shutdown.0.send(());
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut alive).await;
                 break if cancel.is_cancelled() { Ok(()) } else { Err(anyhow!("转发通道已断开")) };

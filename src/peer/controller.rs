@@ -2,7 +2,7 @@
 //!
 //! 对应 omarchyuu `transport/rtc/peer.rs`(NativePeer)的端口转发子集:
 //! 音视频 m-line 形状保持官方一致(audio_0 sendrecv + 5 条 recvonly
-//! video),但无媒体收发;CONTROL 通道承载 PB ECHO 握手,固定纯 SCTP
+//! video),默认不收媒体，开启预热时只接收丢弃;CONTROL 通道承载 PB ECHO 握手,固定纯 SCTP
 //! 载体(offer 不写 `a=x-uuremote-mix-kcp`,KCP 载体留待后续)。
 
 use crate::forward;
@@ -63,6 +63,8 @@ fn official_data_channel_init(
 
 pub(crate) struct ControllerPeer {
     core: ConnectionCore,
+    pub(crate) rights: super::rights::SyncClient,
+    pub(crate) warmup: Option<Arc<super::warmup::Warmup>>,
     relay_only: AtomicBool,
     cancel: CancellationToken,
     connected: Arc<AtomicBool>,
@@ -85,14 +87,38 @@ impl ControllerPeer {
     pub(crate) async fn new(
         ice_servers: Vec<RTCIceServer>,
         relay: bool,
+        screen_warmup: bool,
         cancel: CancellationToken,
     ) -> Result<(Self, mpsc::UnboundedReceiver<RTCIceCandidateInit>)> {
         let mut media = MediaEngine::default();
         register_uu_codecs(&mut media)?;
         register_uu_header_extensions(&mut media)?;
+        let mut registry = webrtc::interceptor::registry::Registry::new();
+        let timing = screen_warmup.then(super::rtcp_timing::RtcpTiming::new);
+        let mut feedback = None;
+        if let Some(timing) = &timing {
+            use std::time::Duration;
+            use webrtc::api::interceptor_registry::{
+                configure_twcc_receiver_with_builder, configure_twcc_sender_only,
+            };
+            // OpenUUYC 02f608b5: RR and TWCC writers must pass through the XR adapter.
+            registry.add(Box::new(timing.clone()));
+            registry.add(Box::new(
+                webrtc::interceptor::report::receiver::ReceiverReport::builder()
+                    .with_jittered_media_intervals(Duration::from_secs(1), Duration::from_secs(5)),
+            ));
+            let (tx, rx) = tokio::sync::watch::channel(Duration::from_millis(100));
+            feedback = Some(tx);
+            registry = configure_twcc_receiver_with_builder(
+                registry,
+                &mut media,
+                webrtc::interceptor::twcc::receiver::Receiver::builder().with_interval_updates(rx),
+            )?;
+            registry = configure_twcc_sender_only(registry, &mut media)?;
+        }
         let core = ConnectionCore::new(
             media,
-            webrtc::interceptor::registry::Registry::new(),
+            registry,
             ConnectionCore::settings(),
             RTCConfiguration {
                 ice_servers: ice_servers.clone(),
@@ -120,6 +146,29 @@ impl ControllerPeer {
         connection.on_peer_connection_state_change(Box::new(move |state| {
             use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
             tracing::info!(?state, "controller peer connection state changed");
+            if let Some(tx) = &feedback {
+                use crate::rtc::negotiation::{
+                    UU_LOCAL_SEND_START_BPS, uu_transport_feedback_interval,
+                };
+                use RTCPeerConnectionState as State;
+                let budget = match state {
+                    State::Connected => Some(UU_LOCAL_SEND_START_BPS),
+                    State::Disconnected | State::Failed | State::Closed => Some(0),
+                    _ => None,
+                };
+                if let Some(bps) = budget {
+                    let interval = uu_transport_feedback_interval(bps);
+                    tx.send_if_modified(|old| {
+                        if *old == interval {
+                            false
+                        } else {
+                            *old = interval;
+                            true
+                        }
+                    });
+                    tracing::info!(interval_ms = interval.as_millis(), "TWCC feedback interval");
+                }
+            }
             state_connected.store(
                 state == RTCPeerConnectionState::Connected,
                 Ordering::Release,
@@ -196,8 +245,30 @@ impl ControllerPeer {
         };
         let control = by_label("CONTROL_DATA_CHANNEL");
         let file = by_label("FILE_DATA_CHANNEL");
+        let warmup = timing.map(|timing| {
+            Arc::new(super::warmup::Warmup::install(
+                &connection,
+                by_label("TEXT_DATA_CHANNEL"),
+                by_label("STREAMER_DATA_CHANNEL"),
+                timing,
+                cancel.clone(),
+            ))
+        });
+        let text = by_label("TEXT_DATA_CHANNEL");
+        let pending = Arc::new(super::rights::Pending::default());
+        let replies = pending.clone();
+        let screen = warmup.as_ref().map(Arc::downgrade);
+        text.on_message(Box::new(move |message| {
+            replies.observe(&message.data);
+            if let Some(w) = screen.as_ref().and_then(|w| w.upgrade()) {
+                w.observe(&message.data);
+            }
+            Box::pin(async {})
+        }));
         let peer = Self {
             core,
+            rights: super::rights::SyncClient { text, pending },
+            warmup,
             relay_only: AtomicBool::new(relay),
             cancel: cancel.clone(),
             connected,
@@ -276,7 +347,13 @@ impl ControllerPeer {
         });
         let reply_handshake = handshake_connected.clone();
         let reply_target = Arc::downgrade(control);
+        let warmup = self.warmup.as_ref().map(Arc::downgrade);
+        let replies = self.rights.pending.clone();
         control.on_message(Box::new(move |message| {
+            replies.observe(&message.data);
+            if let Some(w) = warmup.as_ref().and_then(|w| w.upgrade()) {
+                w.observe(&message.data);
+            }
             let reply_target = reply_target.clone();
             let handshake = reply_handshake.clone();
             let data = message.data;
@@ -359,6 +436,9 @@ impl ControllerPeer {
         );
         let description =
             webrtc::peer_connection::sdp::session_description::RTCSessionDescription::answer(sdp)?;
+        if let Some(w) = &self.warmup {
+            w.answer(&description);
+        }
         let mut ice = self.remote_ice.lock().await;
         self.core
             .connection
@@ -553,6 +633,11 @@ impl ControllerPeer {
     /// 会话结束由信令侧统一关闭;保留显式关闭入口。
     #[allow(dead_code)]
     pub(crate) async fn close(&self) -> Result<()> {
+        if let Some(w) = &self.warmup
+            && let Err(error) = w.stop().await
+        {
+            tracing::warn!(%error,"screen warmup: stop failed, closing peer");
+        }
         self.cancel.cancel();
         self.transport.close();
         self.core.close().await

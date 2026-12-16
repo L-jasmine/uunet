@@ -113,12 +113,14 @@ pub(crate) struct View {
     pub timers: String,
     pub queues: String,
     pub reports: String,
+    pub entitlement_sync: &'static str,
     pub layers: Vec<String>,
     pub notice: String,
 }
 
 #[derive(Default)]
 struct Shared {
+    rights: Option<Arc<VerifiedRights>>,
     view: View,
     queued: Option<Mode>,
     busy: bool,
@@ -128,6 +130,12 @@ struct Shared {
 #[derive(Clone, Default)]
 pub(crate) struct Handle(Arc<Mutex<Shared>>);
 impl Handle {
+    pub fn update_rights(&self, rights: Arc<VerifiedRights>) {
+        self.0.lock().unwrap().rights = Some(rights);
+    }
+    pub fn sync_status(&self, status: &'static str) {
+        self.0.lock().unwrap().view.entitlement_sync = status;
+    }
     pub fn cycle_ack(&self) {
         self.0.lock().unwrap().view.ack_pending = true;
     }
@@ -341,7 +349,6 @@ pub(crate) struct Session {
     tls_selected: bool,
     manual_choice: Option<Mode>,
     pub handle: Handle,
-    rights: Option<VerifiedRights>,
     last: Option<Instant>,
     pending: Option<Pending>,
     remote: Option<Switch>,
@@ -358,8 +365,9 @@ pub(crate) struct Session {
     forced: bool,
 }
 impl Session {
-    pub fn new(info: &ControlSessionInfo, mode: Mode, rights: Option<VerifiedRights>) -> Self {
+    pub fn new(info: &ControlSessionInfo, mode: Mode, rights: Option<Arc<VerifiedRights>>) -> Self {
         let handle = Handle::default();
+        handle.0.lock().unwrap().rights = rights;
         let turn = info
             .ice_servers
             .iter()
@@ -404,7 +412,6 @@ impl Session {
             tls_selected: false,
             manual_choice: None,
             handle,
-            rights,
             last: None,
             pending: None,
             remote: None,
@@ -460,7 +467,8 @@ impl Session {
         }
     }
     pub fn take_request(&mut self) -> Option<Switch> {
-        let allowed = |name| self.rights.as_ref().and_then(|r| r.enabled(name)) == Some(true);
+        let rights = self.handle.0.lock().unwrap().rights.clone();
+        let allowed = |name| rights.as_ref().and_then(|r| r.enabled(name)) == Some(true);
         self.select_request(
             allowed("relay_connection"),
             allowed("international_connect"),

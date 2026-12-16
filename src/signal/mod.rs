@@ -459,7 +459,22 @@ impl SignalSession {
                 packet = self.next_packet() => {
                     match packet {
                         Err(error) => break Err(error),
-                        Ok(EnginePacket::Message(SocketPacket::Event { event, args, .. })) if event == "forward_setting" => {
+                        Ok(EnginePacket::Message(SocketPacket::Event { event, args, binary, .. })) if event == "forward_setting" => {
+                            if let Some(w)=&peer.warmup && let Some(env)=args.first() && env.get("client_id").is_none_or(|v| v.as_str()==Some(&info.client_id)) {
+                                let data=&env["data"];
+                                match data["type"].as_str() {
+                                    Some("signal_app_data") => {
+                                        let field=&data["signal_app_data"]["binary_data"];
+                                        if field["_placeholder"]==true && let Some(bytes)=field["num"].as_u64().and_then(|i|usize::try_from(i).ok()).and_then(|i|binary.get(i)) {w.observe(bytes);}
+                                    }
+                                    Some("device_capability") => {
+                                        if let Ok(caps)=serde_json::from_value::<crate::capability::DeviceCapability>(data["device_capability"].clone()) && caps.ice_id==info.ice_id {
+                                            w.capability(caps.display_info.first().map(|d| d.id));
+                                        }
+                                    }
+                                    _=>{}
+                                }
+                            }
                             network.forward(&args, &info);
                         }
                         Ok(EnginePacket::Message(SocketPacket::Event { event, args, .. }))

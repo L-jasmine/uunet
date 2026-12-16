@@ -68,7 +68,17 @@ Keys inside the TUI are shown at the bottom of each page:
 - **Host page** — manage the dial whitelist (targets this machine may be
   asked to connect to)
 
+### Optional screen tests
+
+Both modes attempt `CaptureSetting` auto quality within verified account limits, without changing monitor resolution or DPI. Every 30 seconds from STREAMER open, active capture with new identifiable video packets sends `connection_period_stats_event` with per-track packet totals and sequence-based loss estimates. Decoded and rendered frame counts are zero. The send count is local, not a peer ACK. The 20-second test usually ends before the first report.
+
+`./target/release/uunet --screen-keepalive` keeps real screen capture active for the manual mapping session instead of using a timer. It discards media without decoding, opening a window or saving it. Disconnect the mapping session or quit normally to request stop. Use only with permission. Automatic retries do not restart capture. Choose this or the timed mode below, not both.
+
+`./target/release/uunet --screen-warmup` opts in for each manual controller connection, not automatic retries. Use only on devices where you have permission to capture the screen. This requests **real screen capture** before starting TCP listeners on the same connection. Remote privacy indicators and permission checks still apply. The controller discards incoming media without decoding, displaying or saving it. The timer starts at the start request, not the first frame; after 20 seconds it requests capture stop, not monitor power-off. If setup is unavailable, mapping proceeds without capture. Failure to send stop or continued video after a short grace period closes the session. This experiment uses bandwidth and does not guarantee a speedup. Omit the option for normal operation.
+
 ### Comparing routes
+
+For compatible peers (platform 1 ≥ 4.47.0, macOS ≥ 4.46.0), the controller sends verified account rights over TEXT after the PB handshake. Press `r` to check peer acknowledgement. Forwarding waits at most two seconds for this step; retries continue in the background. Active sessions poll for fresh verified snapshots at intervals of up to five minutes, sooner near expiry. This is not a push subscription. An acknowledgement does not imply a faster route.
 
 `c` uses the last successful per-device choice. New devices use smart selection: connect with the server defaults first, then try one TLS restart only on an actual cross-border relay when both rights are verified, automatic switching is not disabled and TURNS is available. Domestic and direct routes are left alone. If account rights cannot be verified, automatic mode can still connect without an entitlement snapshot. Press `r`, choose with ↑/↓ and press Enter to connect or restart ICE on the current session. Esc returns to the rules. All modes honor forced relay. Official default follows signaling policy without uunet’s proactive TLS upgrade. Manual relay requires verified access. Ordinary relay allows TURN and TURNS. UDP relay only uses provided `turn:` UDP URLs (UDP is the default when transport is omitted); it fails rather than silently switching protocols. TLS relay only uses server-provided `turns:` URLs. TLS does not guarantee a faster or different server.
 

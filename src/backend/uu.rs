@@ -189,19 +189,30 @@ pub async fn list_devices() -> Result<Vec<Device>> {
         .get(nrd::DEVICE_LIST_PATH, Scope::AccountDevice)
         .await
         .map_err(transport)?;
-    let mut devices = Vec::new();
-    if let Some(current) = data.current_device {
-        devices.push(to_device(current));
-    }
-    devices.extend(data.my_binded_devices.into_iter().map(to_device));
-    *device_cache().lock().unwrap() = devices.clone();
+    let entries: Vec<_> = data
+        .current_device
+        .into_iter()
+        .chain(data.my_binded_devices)
+        .map(|info| (info.platform, to_device(info)))
+        .collect();
+    let devices = entries.iter().map(|(_, d)| d.clone()).collect();
+    *device_cache().lock().unwrap() = entries;
     Ok(devices)
 }
 
 /// 本次进程内拉取过的设备目录,供标题栏按设备号查名字。
-fn device_cache() -> &'static Mutex<Vec<Device>> {
-    static C: OnceLock<Mutex<Vec<Device>>> = OnceLock::new();
+fn device_cache() -> &'static Mutex<Vec<(i32, Device)>> {
+    static C: OnceLock<Mutex<Vec<(i32, Device)>>> = OnceLock::new();
     C.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub(crate) fn cached_version(id: &str) -> Option<(i32, String)> {
+    device_cache()
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(_, d)| d.id == id)
+        .map(|(platform, d)| (*platform, d.detail.clone()))
 }
 
 /// 按设备号查已缓存的设备(仅限本进程拉取过列表的)。
@@ -210,6 +221,6 @@ pub fn cached_device(id: &str) -> Option<Device> {
         .lock()
         .unwrap()
         .iter()
-        .find(|d| d.id == id)
-        .cloned()
+        .find(|(_, d)| d.id == id)
+        .map(|(_, d)| d.clone())
 }

@@ -67,6 +67,52 @@ impl VerifiedRights {
             .saturating_add(self.received.elapsed().as_secs())
     }
 
+    pub(crate) fn refresh_after(&self) -> Duration {
+        // Refresh before expiry, without busy-looping on short-lived tables.
+        Duration::from_secs(
+            self.expires
+                .saturating_sub(self.now())
+                .saturating_sub(30)
+                .clamp(10, 300),
+        )
+    }
+
+    /// Select only rates and auto-quality tiers covered by the current signed periods.
+    pub(crate) fn capture_limits(&self) -> Option<(i32, i32)> {
+        let now = self.now();
+        if now >= self.expires {
+            return None;
+        }
+        let limit = |name: &str, field: &str| {
+            self.features
+                .get(name)?
+                .periods
+                .iter()
+                .find(|p| {
+                    p.start_time.is_none_or(|a| now >= a) && p.end_time.is_none_or(|b| now < b)
+                })?
+                .limit
+                .get(field)
+        };
+        let fps = limit("screen_refresh_rate", "fps")?;
+        let quality = limit("screen_quality", "quality")?;
+        let rate = [144, 90, 60, 30].into_iter().find(|&n| match fps {
+            Value::Null => true,
+            Value::Array(a) => a.contains(&Value::from(n)),
+            Value::Number(max) => max.as_i64().is_some_and(|m| m >= i64::from(n)),
+            _ => false,
+        })?;
+        let (tier, _) = [(4, "bluray"), (3, "hd"), (2, "general")]
+            .into_iter()
+            .find(|(_, q)| {
+                quality.is_null()
+                    || quality
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(*q)))
+            })?;
+        Some((rate, tier))
+    }
+
     pub(crate) fn enabled(&self, name: &str) -> Option<bool> {
         let now = self.now();
         if now >= self.expires {
@@ -188,6 +234,18 @@ impl NrdClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn capture_limits_follow_current_period_and_expiry() {
+        let mut rights=VerifiedRights{received:Instant::now(),timestamp:100,expires:200,
+            features:serde_json::from_value(serde_json::json!({
+                "screen_refresh_rate":{"periods":[{"grant_type":1,"end_time":100,"limit":{"fps":[144]}},{"grant_type":0,"limit":{"fps":[30,60]}}]},
+                "screen_quality":{"periods":[{"grant_type":0,"limit":{"quality":["general","hd"]}}]}
+            })).unwrap()};
+        assert_eq!(rights.capture_limits(), Some((60, 3)));
+        rights.expires = 100;
+        assert_eq!(rights.capture_limits(), None);
+    }
+
     #[test]
     fn mapping_attachment_only_sends_current_verified_schedule() {
         use crate::pb::build_port_mapping_connect_frames;

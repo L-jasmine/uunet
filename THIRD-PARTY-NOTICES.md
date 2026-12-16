@@ -17,6 +17,9 @@ protocol and transport (`src/forward/`), the KCP control transport
 peer and session orchestration are copied and adapted from those projects.
 The account entitlement verifier (`src/backend/nrd/entitlements.rs`) and
 network control logic (`src/network.rs`) also adapt OpenUUYC main at `7922e25c`.
+The RTCP timing interceptor (`src/peer/rtcp_timing.rs`), feedback wiring,
+entitlement sync and screen test modules (`src/peer/rights.rs`,
+`src/peer/warmup.rs`, `src/peer/warmup/`) adapt OpenUUYC main `02f608b5`.
 
 These portions remain subject to the upstream **OpenUUYC Copyright,
 Provenance and License Notice**, reproduced verbatim in

@@ -39,6 +39,12 @@ struct Cli {
     /// 登录成功后启动被控服务(在线 + 仅端口转发)
     #[arg(long)]
     host: bool,
+    /// 实验：手动连接时请求真实屏幕流 20 秒，仅接收丢弃，不显示或保存
+    #[arg(long)]
+    screen_warmup: bool,
+    /// 实验：持续接收并丢弃真实屏幕流，直到断开映射；不解码、显示或保存
+    #[arg(long, conflicts_with = "screen_warmup")]
+    screen_keepalive: bool,
     /// 日志过滤器,例如 info、debug 或 uunet_host=trace
     #[arg(long, global = true)]
     log_level: Option<String>,
@@ -53,11 +59,16 @@ async fn main() -> Result<()> {
         .install_default()
         .expect("安装 rustls ring 加密提供者失败");
     backend::init(cli.mock);
+    if cli.screen_warmup || cli.screen_keepalive {
+        controller::enable_screen_warmup(cli.screen_keepalive);
+    }
     tracing::info!("uunet 启动:mock={} host={}", cli.mock, cli.host);
     if cli.host {
         host::enable_at_startup();
     }
-    app::run().await
+    let outcome = app::run().await;
+    controller::shutdown_warmups().await;
+    outcome
 }
 
 /// 日志写 `~/.uunet/logs/uunet.log`(按天滚动),仿 vibegate 的
