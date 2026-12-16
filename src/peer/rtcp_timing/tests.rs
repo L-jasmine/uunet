@@ -73,6 +73,25 @@ async fn rejected_write_is_not_reported_as_sent() {
 }
 
 #[test]
+fn separate_media_rates_and_unknown_rtt() {
+    let counts = Counters {
+        audio: 2048,
+        video: 4096,
+        rtcp_rx: 1024,
+        twcc: 40,
+        xr: 10,
+        rr: 2,
+        ..Default::default()
+    };
+    let lines = counts.lines(Counters::default(), 2.0, None);
+    assert!(lines[0].contains("视频 2.0  音频 1.0  RTCP↓ 0.50"));
+    assert!(lines[1].contains("TWCC 20.0/s  XR 5.0/s  RR 1.0/s  媒体 RTT --"));
+    let quiet = counts.lines(counts, 1.0, Some(Duration::from_millis(70)));
+    assert!(quiet[0].contains("视频 0.0  音频 0.0"));
+    assert!(quiet[1].contains("70ms"));
+}
+
+#[test]
 fn feedback_interval_follows_peer_state_budget() {
     use crate::rtc::negotiation::{UU_LOCAL_SEND_START_BPS, uu_transport_feedback_interval};
     assert_eq!(

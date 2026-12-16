@@ -126,19 +126,23 @@ static SCREEN_WARMUP: OnceLock<ScreenMode> = OnceLock::new();
 
 #[derive(Clone, Copy, PartialEq)]
 enum ScreenMode {
+    Feedback,
     Timed,
     Continuous,
 }
 
-pub(crate) fn enable_screen_warmup(continuous: bool) {
-    let _ = SCREEN_WARMUP.set(if continuous {
+pub(crate) fn enable_screen_warmup(continuous: bool, feedback_only: bool) {
+    let _ = SCREEN_WARMUP.set(if feedback_only {
+        ScreenMode::Feedback
+    } else if continuous {
         ScreenMode::Continuous
     } else {
         ScreenMode::Timed
     });
     tracing::info!(
         continuous,
-        "screen warmup enabled for manual mapping connections only"
+        feedback_only,
+        "media feedback enabled for manual mapping connections only"
     );
 }
 
@@ -466,7 +470,9 @@ async fn run_session(
         result=&mut alive=>{let _=peer.close().await;return result.and(Err(anyhow!("权益同步期间信令已断开")));},
         _=tokio::time::timeout(std::time::Duration::from_secs(2),first)=>{},
     }
-    if let Some(screen) = &peer.warmup {
+    if let Some(screen) = &peer.warmup
+        && warmup != Some(ScreenMode::Feedback)
+    {
         set_status(
             device_id,
             MappingStatus {
@@ -520,6 +526,34 @@ async fn run_session(
         None => "区域未知",
     };
     let outcome = loop {
+        if let Some(screen) = &peer.warmup {
+            handle.update_media(screen.is_active(), screen.diagnostics());
+            if let Some(enable) = handle.take_screen_request() {
+                tracing::info!(enable, "manual screen toggle on existing mapping");
+                let change = async {
+                    if enable {
+                        screen.start(true, handle.capture_limits()).await
+                    } else {
+                        screen.stop().await
+                    }
+                };
+                let result = tokio::select! {
+                    biased;
+                    _=session_cancel.cancelled()=>break if cancel.is_cancelled(){Ok(())}else{Err(anyhow!("切换屏幕时连接已结束"))},
+                    result=&mut alive=>break result,
+                    result=change=>result,
+                };
+                if let Err(error) = result {
+                    tracing::warn!(%error,enable,"manual screen toggle failed");
+                    if !enable || screen.stop().await.is_err() {
+                        break Err(NonRetryable(anyhow!("屏幕停止请求失败，已断开会话")).into());
+                    }
+                    handle.finish_screen(false, Some(error.to_string()));
+                } else {
+                    handle.finish_screen(screen.is_active(), None);
+                }
+            }
+        }
         let deadline = peer.warmup.as_ref().and_then(|screen| screen.deadline());
         let warmup_status = peer
             .warmup

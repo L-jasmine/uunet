@@ -328,6 +328,24 @@ fn disabled_automatic_policy_ignores_notifications() {
 }
 
 #[test]
+fn media_controls_require_opt_in_and_ignore_stale_stops() {
+    let handle = Handle::default();
+    assert!(handle.request_screen().is_err());
+    handle.update_media(false, vec![]);
+    handle.request_screen().unwrap();
+    assert!(handle.request_screen().is_err());
+    assert_eq!(handle.take_screen_request(), Some(true));
+    handle.finish_screen(true, None);
+    handle.request_screen().unwrap();
+    handle.update_media(false, vec![]);
+    assert_eq!(handle.take_screen_request(), None);
+    assert!(!handle.snapshot().screen_pending);
+    handle.update_media(true, vec![]);
+    handle.request_screen().unwrap();
+    assert_eq!(handle.take_screen_request(), Some(false));
+}
+
+#[test]
 fn duplicate_requests_cooldown_and_missing_rights() {
     let mut session = Session::new(&room(), Mode::Auto, None);
     let handle = session.handle.clone();

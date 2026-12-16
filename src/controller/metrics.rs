@@ -76,6 +76,8 @@ pub(super) struct Metrics {
     download: Rate,
     window_up: u64,
     window_down: u64,
+    window_peak: f64,
+    window_connections: usize,
     max_write: Duration,
     pub line: String,
 }
@@ -95,6 +97,8 @@ impl Metrics {
             download: Rate::default(),
             window_up: 0,
             window_down: 0,
+            window_peak: 0.0,
+            window_connections: 0,
             max_write: Duration::ZERO,
             line: String::new(),
         }
@@ -114,9 +118,11 @@ impl Metrics {
         self.since = now;
         let (mut up, mut down) = (0, 0);
         let mut write = Duration::ZERO;
+        let mut connections = 0;
         let mut pending = 0;
         for status in stats {
             let mut s = super::lock_status(status);
+            connections += s.connections;
             up += s.sent.saturating_sub(s.total_sent);
             down += s.received.saturating_sub(s.total_received);
             s.total_sent = s.sent;
@@ -163,6 +169,8 @@ impl Metrics {
         let rtt = ms.map_or_else(|| "--ms".into(), |v| format!("{v}ms"));
         let upload = self.upload.record(up, elapsed);
         let download = self.download.record(down, elapsed);
+        self.window_connections = self.window_connections.max(connections);
+        self.window_peak = self.window_peak.max(download);
         let seconds = now.duration_since(self.started).as_secs_f64();
         let rates = format!(
             "会话均值/峰值  ↓{}  ↑{}",
@@ -183,10 +191,13 @@ impl Metrics {
             let interval = now.duration_since(self.last_log).as_secs_f64();
             tracing::info!(%route,%rtt,%quality,%rates,%ack,ack_transition,write_max_ms=self.max_write.as_millis() as u64,pending,
                 up_bytes=self.window_up,down_bytes=self.window_down,
+                sampled_connections_max=self.window_connections,peak_down_kib_s=self.window_peak/1024.0,
                 up_kib_s=self.window_up as f64/interval/1024.0,down_kib_s=self.window_down as f64/interval/1024.0,"mapping sample");
             self.last_log = now;
             self.window_up = 0;
             self.window_down = 0;
+            self.window_peak = 0.0;
+            self.window_connections = 0;
             self.max_write = Duration::ZERO;
         }
         self.line = format!(

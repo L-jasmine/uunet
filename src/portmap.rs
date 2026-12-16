@@ -133,6 +133,13 @@ pub fn PortMap(props: &mut PortMapProps, mut hooks: Hooks) -> impl Into<AnyEleme
                 KeyCode::Esc if layers_open.get() => layers_open.set(false),
                 KeyCode::Esc | KeyCode::Char('r') => network_open.set(false),
                 _ if layers_open.get() => {}
+                KeyCode::Char('v') => {
+                    let result = controller::mapping_status(&device_id_for_form)
+                        .network
+                        .ok_or_else(|| anyhow::anyhow!("请先连接设备"))
+                        .and_then(|h| h.request_screen());
+                    network_error.set(result.err().map(|e| e.to_string()).unwrap_or_default());
+                }
                 KeyCode::Char('a') => {
                     if let Some(handle) = controller::mapping_status(&device_id_for_form).network {
                         handle.cycle_ack();
@@ -728,8 +735,23 @@ struct NetworkWidget {
 impl Widget for NetworkWidget {
     fn render(self, area: Rect, buf: &mut ratatui_kit::ratatui::buffer::Buffer) {
         let view = self.view;
+        let mut lines = Vec::new();
+        if let Some(media) = view.media {
+            let action = if view.screen_pending {
+                "切换中…"
+            } else if view.screen_active {
+                "已请求采集 · v 停止屏幕"
+            } else {
+                "未请求采集 · v 开启真实屏幕采集（持续）"
+            };
+            lines.push(Line::from(format!(" 媒体反馈 · {action}")).cyan());
+            if let Some(error) = view.screen_error {
+                lines.push(Line::from(format!(" {error}")).yellow());
+            }
+            lines.extend(media.into_iter().map(|s| Line::from(format!(" {s}"))));
+        }
         if self.layers {
-            let lines = if view.layers.is_empty() {
+            let layers: Vec<Line> = if view.layers.is_empty() {
                 vec![Line::from(" 请先连接设备，等待采样")]
             } else {
                 view.layers
@@ -737,12 +759,12 @@ impl Widget for NetworkWidget {
                     .map(|line| Line::from(format!(" {line}")))
                     .collect()
             };
+            lines.extend(layers);
             Paragraph::new(lines)
                 .block(Block::bordered().title(" 接收分层诊断 · 主控视角 "))
                 .render(area, buf);
             return;
         }
-        let mut lines = Vec::new();
         if !view.policy.is_empty() {
             use webrtc::sctp::association::AckMode;
             let label = match view.ack {

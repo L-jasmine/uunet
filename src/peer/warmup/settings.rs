@@ -56,7 +56,7 @@ struct Issue {
     code: i32,
 }
 
-fn encode(rate: i32, tier: i32, codec: i32) -> Result<Vec<u8>> {
+fn encode(rate: i32, tier: i32, codec: i32, base: i64) -> Result<Vec<u8>> {
     let fps = match rate {
         30 => 1,
         60 => 2,
@@ -86,11 +86,11 @@ fn encode(rate: i32, tier: i32, codec: i32) -> Result<Vec<u8>> {
         fps_count: rate,
     };
     let rpc = Request {
-        header: Some(Header { id: ID }),
+        header: Some(Header { id: base + ID }),
         settings: Some(settings),
     };
     Ok(PbControlMessage {
-        seq: ID,
+        seq: base + ID,
         timestamp: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -100,9 +100,9 @@ fn encode(rate: i32, tier: i32, codec: i32) -> Result<Vec<u8>> {
     .encode_to_vec())
 }
 
-pub(super) fn response(bytes: &[u8]) -> Option<i32> {
+pub(super) fn response(bytes: &[u8], base: i64) -> Option<i32> {
     let reply = Response::decode(bytes).ok()?;
-    if reply.header?.id != ID {
+    if reply.header?.id != base + ID {
         return None;
     }
     Some(
@@ -117,7 +117,7 @@ pub(super) fn response(bytes: &[u8]) -> Option<i32> {
 }
 
 impl Warmup {
-    pub(super) async fn configure(&self, limits: Option<(i32, i32)>) -> Result<()> {
+    pub(super) async fn configure(&self, limits: Option<(i32, i32)>, base: i64) -> Result<()> {
         let (rate, tier) = limits.context("无可验证的帧率或画质范围")?;
         let codec = self
             .state
@@ -125,7 +125,7 @@ impl Warmup {
             .unwrap()
             .codec
             .context("未协商 H264/H265")?;
-        let data = encode(rate, tier, codec)?;
+        let data = encode(rate, tier, codec, base)?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.state.lock().unwrap().settings = Some(tx);
         self.send(data).await?;
@@ -145,7 +145,7 @@ mod tests {
     #[test]
     fn settings_leave_monitor_unchanged() {
         let Some(PbPayload::RpcRequest(raw)) =
-            PbControlMessage::decode(encode(144, 4, 2).unwrap().as_slice())
+            PbControlMessage::decode(encode(144, 4, 2, 0).unwrap().as_slice())
                 .unwrap()
                 .payload
         else {
@@ -157,13 +157,13 @@ mod tests {
             (s.fps, s.fps_count, s.quality, s.auto_quality, s.codec),
             (4, 144, 5, 4, 2)
         );
-        assert!(encode(120, 4, 2).is_err());
+        assert!(encode(120, 4, 2, 0).is_err());
     }
     #[test]
     fn only_accept_matching_setting_reply() {
-        assert_eq!(response(&[10, 2, 8, 2, 18, 0]), Some(0));
-        assert_eq!(response(&[10, 2, 8, 2, 18, 4, 10, 2, 8, 7]), Some(7));
-        assert_eq!(response(&[10, 2, 8, 1, 18, 0]), None);
-        assert_eq!(response(&[10, 2, 8, 2, 90, 0]), None);
+        assert_eq!(response(&[10, 2, 8, 2, 18, 0], 0), Some(0));
+        assert_eq!(response(&[10, 2, 8, 2, 18, 4, 10, 2, 8, 7], 0), Some(7));
+        assert_eq!(response(&[10, 2, 8, 2, 18, 0], 4), None);
+        assert_eq!(response(&[10, 2, 8, 2, 90, 0], 0), None);
     }
 }

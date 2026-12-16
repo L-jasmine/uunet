@@ -45,6 +45,9 @@ struct Cli {
     /// 实验：持续接收并丢弃真实屏幕流，直到断开映射；不解码、显示或保存
     #[arg(long, conflicts_with = "screen_warmup")]
     screen_keepalive: bool,
+    /// 仅启用媒体反馈和诊断，默认不开屏；r 面板按 v 手动启停真实屏幕采集
+    #[arg(long, conflicts_with_all = ["screen_warmup", "screen_keepalive"])]
+    media_feedback: bool,
     /// 日志过滤器,例如 info、debug 或 uunet_host=trace
     #[arg(long, global = true)]
     log_level: Option<String>,
@@ -59,8 +62,8 @@ async fn main() -> Result<()> {
         .install_default()
         .expect("安装 rustls ring 加密提供者失败");
     backend::init(cli.mock);
-    if cli.screen_warmup || cli.screen_keepalive {
-        controller::enable_screen_warmup(cli.screen_keepalive);
+    if cli.screen_warmup || cli.screen_keepalive || cli.media_feedback {
+        controller::enable_screen_warmup(cli.screen_keepalive, cli.media_feedback);
     }
     tracing::info!("uunet 启动:mock={} host={}", cli.mock, cli.host);
     if cli.host {

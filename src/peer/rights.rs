@@ -142,7 +142,7 @@ impl SyncClient {
         supported: bool,
     ) {
         // Keep account updates separate from the screen RPC and action IDs.
-        let mut id = 100i64;
+        let mut id = 1i64 << 30;
         loop {
             if !supported {
                 handle.sync_status("版本不支持或未知");

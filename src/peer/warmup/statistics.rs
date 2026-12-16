@@ -3,6 +3,7 @@
 use super::*;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
 
 const PERIOD: Duration = Duration::from_secs(30);
 #[derive(Default)]

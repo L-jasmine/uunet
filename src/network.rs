@@ -100,6 +100,10 @@ fn next_ack(mode: AckMode) -> AckMode {
 pub(crate) struct View {
     pub ack: AckMode,
     pub ack_pending: bool,
+    pub media: Option<Vec<String>>,
+    pub screen_active: bool,
+    pub screen_pending: bool,
+    pub screen_error: Option<String>,
     pub policy: String,
     pub preference: Mode,
     pub tls_in_flight: bool,
@@ -120,6 +124,7 @@ pub(crate) struct View {
 
 #[derive(Default)]
 struct Shared {
+    screen_request: Option<bool>,
     rights: Option<Arc<VerifiedRights>>,
     view: View,
     queued: Option<Mode>,
@@ -135,6 +140,42 @@ impl Handle {
     }
     pub fn sync_status(&self, status: &'static str) {
         self.0.lock().unwrap().view.entitlement_sync = status;
+    }
+    pub fn capture_limits(&self) -> Option<(i32, i32)> {
+        self.0.lock().unwrap().rights.as_ref()?.capture_limits()
+    }
+    pub fn update_media(&self, active: bool, lines: Vec<String>) {
+        let mut s = self.0.lock().unwrap();
+        s.view.media = Some(lines);
+        s.view.screen_active = active;
+    }
+    pub fn request_screen(&self) -> Result<()> {
+        let mut s = self.0.lock().unwrap();
+        anyhow::ensure!(
+            s.view.media.is_some(),
+            "请以 --media-feedback 或屏幕模式重新连接"
+        );
+        anyhow::ensure!(!s.view.screen_pending, "屏幕请求处理中");
+        s.screen_request = Some(!s.view.screen_active);
+        s.view.screen_pending = true;
+        s.view.screen_error = None;
+        Ok(())
+    }
+    pub fn take_screen_request(&self) -> Option<bool> {
+        let mut s = self.0.lock().unwrap();
+        let expected = s.screen_request.take()?;
+        // A timed stop can win a race with a queued stop. Never turn it into a start.
+        if expected == s.view.screen_active {
+            s.view.screen_pending = false;
+            return None;
+        }
+        Some(expected)
+    }
+    pub fn finish_screen(&self, active: bool, error: Option<String>) {
+        let mut s = self.0.lock().unwrap();
+        s.view.screen_active = active;
+        s.view.screen_pending = false;
+        s.view.screen_error = error;
     }
     pub fn cycle_ack(&self) {
         self.0.lock().unwrap().view.ack_pending = true;

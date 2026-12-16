@@ -43,7 +43,7 @@ fn no_display_and_removed_monitors_cannot_start() {
 
 #[test]
 fn registration_only_accepts_matching_response() {
-    let bytes = registration(vec![0, 1, 2, 3, 4]);
+    let bytes = registration(vec![0, 1, 2, 3, 4], 0);
     let Some(PbPayload::RpcRequest(raw)) =
         PbControlMessage::decode(bytes.as_slice()).unwrap().payload
     else {
@@ -69,13 +69,20 @@ fn registration_only_accepts_matching_response() {
     state.observe(&reply(RPC_ID, 42));
     state.observe(&reply(RPC_ID, 0));
     assert_eq!(state.result, Some(42));
+    state.base += 4;
+    state.result = None;
+    state.registering = true;
+    state.observe(&reply(RPC_ID, 0));
+    assert_eq!(state.result, None);
+    state.observe(&reply(RPC_ID + 4, 0));
+    assert_eq!(state.result, Some(0));
 }
 
 #[test]
 fn start_and_stop_target_only_the_same_screen() {
     assert_eq!(WINDOW, Duration::from_secs(20));
     for (enabled, action) in [(true, 8), (false, 7)] {
-        let msg = PbControlMessage::decode(capture(36, enabled).as_slice()).unwrap();
+        let msg = PbControlMessage::decode(capture(36, enabled, 0).as_slice()).unwrap();
         let Some(PbPayload::SimpleAction(a)) = msg.payload else {
             panic!()
         };

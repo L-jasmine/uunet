@@ -6,7 +6,7 @@ use prost::Message;
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -81,13 +81,13 @@ struct TrackResult {
     code: i32,
 }
 
-fn registration(ids: Vec<i32>) -> Vec<u8> {
+fn registration(ids: Vec<i32>, base: i64) -> Vec<u8> {
     let rpc = Register {
-        header: Some(Header { id: RPC_ID }),
+        header: Some(Header { id: base + RPC_ID }),
         tracks: Some(Tracks { ids }),
     };
     PbControlMessage {
-        seq: RPC_ID,
+        seq: base + RPC_ID,
         timestamp: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -96,9 +96,9 @@ fn registration(ids: Vec<i32>) -> Vec<u8> {
     }
     .encode_to_vec()
 }
-fn capture(id: i32, active: bool) -> Vec<u8> {
+fn capture(id: i32, active: bool, base: i64) -> Vec<u8> {
     PbControlMessage {
-        seq: if active { 3 } else { 4 },
+        seq: base + if active { 3 } else { 4 },
         timestamp: 0,
         payload: Some(PbPayload::SimpleAction(PbSimpleAction {
             action: if active { 8 } else { 7 },
@@ -118,6 +118,7 @@ struct Negotiated {
     tracks: Vec<i32>,
     codec: Option<i32>,
     settings: Option<tokio::sync::oneshot::Sender<i32>>,
+    base: i64,
     registering: bool,
     result: Option<i32>,
 }
@@ -151,14 +152,14 @@ impl Negotiated {
             }
             Some(PbPayload::RpcResponse(bytes)) => {
                 if self.settings.is_some()
-                    && let Some(code) = settings::response(&bytes)
+                    && let Some(code) = settings::response(&bytes, self.base)
                     && let Some(tx) = self.settings.take()
                 {
                     let _ = tx.send(code);
                 }
                 if self.registering
                     && let Ok(reply) = Reply::decode(bytes.as_slice())
-                    && reply.header.is_some_and(|h| h.id == RPC_ID)
+                    && reply.header.is_some_and(|h| h.id == self.base + RPC_ID)
                     && let Some(result) = reply.result
                 {
                     self.result = Some(result.code);
@@ -176,7 +177,8 @@ pub(crate) struct Warmup {
     packets: Arc<AtomicU64>,
     stats: Arc<statistics::Stats>,
     active: Mutex<Option<(i32, Option<Instant>)>>,
-    stop_guard: Arc<AtomicBool>,
+    timing: super::rtcp_timing::RtcpTiming,
+    stop_guard: Arc<Mutex<Option<Instant>>>,
 }
 impl Warmup {
     pub fn install(
@@ -190,16 +192,18 @@ impl Warmup {
 
         let packets = Arc::new(AtomicU64::new(0));
         let counter = packets.clone();
-        let stop_guard = Arc::new(AtomicBool::new(false));
+        let stop_guard = Arc::new(Mutex::new(None));
         let guard = stop_guard.clone();
         let stats = Arc::new(statistics::Stats::default());
         stats.install(streamer, cancel.clone());
         timing.monitor(cancel.clone());
+        let monitor = timing.clone();
         let incoming = stats.clone();
         pc.on_track(Box::new(move |track, receiver,_| {
             let video=track.kind()==RTPCodecType::Video;
             let index=track.id().strip_prefix("video_").and_then(|v|v.parse::<i32>().ok()).filter(|v|(0..5).contains(v));
             if video {timing.select_video(track.ssrc());tracing::info!(?index,codec=%track.codec().capability.mime_type,"screen RTP track");}
+            let feedback=timing.clone();
             let metrics=incoming.clone();
             let count=counter.clone();
             let stopped=guard.clone();
@@ -215,6 +219,7 @@ impl Warmup {
                         _=end.cancelled()=>break,
                         result=track.read(&mut buf)=>{
                             let Ok((packet,_))=result else{break;};
+                            feedback.record_rtp(video,packet.payload.len());
                             if video {
                                 if let Some(i)=index {
                                     let h=&packet.header;
@@ -223,7 +228,7 @@ impl Warmup {
                                     metrics.record(i,h.ssrc,h.sequence_number,primary,packet.payload.len());
                                 }
                                 if count.fetch_add(1,Ordering::Relaxed)==0 {tracing::info!("screen warmup: first video RTP discarded");}
-                                if stopped.load(Ordering::Acquire) {
+                                if stopped.lock().unwrap().is_some_and(|at|Instant::now()>=at) {
                                     tracing::warn!("screen warmup: video continued after stop; closing peer");
                                     end.cancel();
                                     break;
@@ -241,6 +246,7 @@ impl Warmup {
             packets,
             stats,
             active: Mutex::new(None),
+            timing: monitor,
             stop_guard,
         }
     }
@@ -306,7 +312,8 @@ impl Warmup {
         Ok(())
     }
     pub async fn start(&self, continuous: bool, limits: Option<(i32, i32)>) -> Result<()> {
-        let (screen, ids) = timeout(Duration::from_secs(3), async {
+        ensure!(!self.is_active(), "屏幕采集已启动");
+        let (screen, ids, base) = timeout(Duration::from_secs(3), async {
             loop {
                 {
                     let mut state = self.state.lock().unwrap();
@@ -315,8 +322,10 @@ impl Warmup {
                         && !state.tracks.is_empty()
                         && self.text.ready_state() == RTCDataChannelState::Open
                     {
+                        state.base += 4;
+                        state.result = None;
                         state.registering = true;
-                        break (screen, state.tracks.clone());
+                        break (screen, state.tracks.clone(), state.base);
                     }
                 }
                 sleep(Duration::from_millis(50)).await;
@@ -324,7 +333,7 @@ impl Warmup {
         })
         .await
         .context("未确认屏幕、采集能力、视频轨道或 TEXT 通道")?;
-        self.send(registration(ids.clone())).await?;
+        self.send(registration(ids.clone(), base)).await?;
         let code = timeout(Duration::from_secs(5), async {
             loop {
                 if let Some(code) = self.state.lock().unwrap().result {
@@ -336,7 +345,7 @@ impl Warmup {
         .await
         .context("视频轨道注册未确认")?;
         ensure!(code == 0, "视频轨道注册被拒绝 ({code})");
-        if let Err(error) = self.configure(limits).await {
+        if let Err(error) = self.configure(limits, base).await {
             self.state.lock().unwrap().settings.take();
             tracing::warn!(%error,"CaptureSetting unconfirmed; continuing with remote settings");
         }
@@ -350,10 +359,18 @@ impl Warmup {
         // Arm before submission: cancellation or a send timeout may race admission.
         let deadline = (!continuous).then(|| Instant::now() + WINDOW);
         *self.active.lock().unwrap() = Some((screen, deadline));
-        self.send(capture(screen, true)).await?;
+        *self.stop_guard.lock().unwrap() = None;
+        self.packets.store(0, Ordering::Relaxed);
+        self.send(capture(screen, true, base)).await?;
         self.stats.enable(true);
         tracing::info!(continuous, "screen warmup: start submitted, discard only");
         Ok(())
+    }
+    pub fn is_active(&self) -> bool {
+        self.active.lock().unwrap().is_some()
+    }
+    pub fn diagnostics(&self) -> Vec<String> {
+        self.timing.diagnostics()
     }
     pub fn deadline(&self) -> Option<Instant> {
         self.active
@@ -391,17 +408,15 @@ impl Warmup {
         let active = *self.active.lock().unwrap();
         if let Some((id, _)) = active {
             self.stats.enable(false);
-            self.send(capture(id, false)).await?;
+            let base = self.state.lock().unwrap().base;
+            self.send(capture(id, false, base)).await?;
             *self.active.lock().unwrap() = None;
             tracing::info!(
                 packets = self.packets.load(Ordering::Relaxed),
                 "screen warmup: stop submitted"
             );
-            let guard = self.stop_guard.clone();
-            tokio::spawn(async move {
-                sleep(Duration::from_secs(3)).await;
-                guard.store(true, Ordering::Release);
-            });
+            // Clear this deadline on restart; a stale timer must never kill a new capture.
+            *self.stop_guard.lock().unwrap() = Some(Instant::now() + Duration::from_secs(3));
         }
         Ok(())
     }

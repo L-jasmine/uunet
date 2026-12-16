@@ -83,6 +83,9 @@ pub(crate) struct RtcpTiming(Arc<Mutex<State>>);
 
 #[derive(Clone, Copy, Default)]
 struct Counters {
+    audio: u64,
+    video: u64,
+    rtcp_rx: u64,
     rr: u64,
     xr: u64,
     twcc: u64,
@@ -91,7 +94,31 @@ struct Counters {
     failures: u64,
 }
 
+impl Counters {
+    fn lines(self, prev: Self, seconds: f64, rtt: Option<Duration>) -> Vec<String> {
+        let kib = |bytes: u64| bytes as f64 / 1024.0 / seconds;
+        let ms = rtt
+            .map(|r| format!("{}ms", r.as_millis()))
+            .unwrap_or_else(|| "--".into());
+        vec![
+            format!(
+                "RTP 载荷↓ 视频 {:.1}  音频 {:.1}  RTCP↓ {:.2} KiB/s",
+                kib(self.video - prev.video),
+                kib(self.audio - prev.audio),
+                kib(self.rtcp_rx - prev.rtcp_rx)
+            ),
+            format!(
+                "反馈↑ TWCC {:.1}/s  XR {:.1}/s  RR {:.1}/s  媒体 RTT {ms}",
+                (self.twcc - prev.twcc) as f64 / seconds,
+                (self.xr - prev.xr) as f64 / seconds,
+                (self.rr - prev.rr) as f64 / seconds
+            ),
+        ]
+    }
+}
+
 struct State {
+    lines: Vec<String>,
     sent: Counters,
     anchor: Instant,
     anchor_ntp: u64,
@@ -143,6 +170,7 @@ impl RtcpTiming {
         let fraction = ((u64::from(unix.subsec_nanos()) << 32) / 1_000_000_000) as u32;
         Self(Arc::new(Mutex::new(State {
             anchor: Instant::now(),
+            lines: Vec::new(),
             sent: Counters::default(),
             anchor_ntp: (u64::from(seconds) << 32) | u64::from(fraction),
             streams: HashMap::new(),
@@ -153,15 +181,44 @@ impl RtcpTiming {
         })))
     }
 
+    pub fn record_rtp(&self, video: bool, size: usize) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if video {
+            state.sent.video += size as u64;
+        } else {
+            state.sent.audio += size as u64;
+        }
+    }
+    pub fn diagnostics(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lines
+            .clone()
+    }
+
     pub(crate) fn monitor(&self, cancel: tokio_util::sync::CancellationToken) {
         let timing = self.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut last = Instant::now();
+            let mut sampled = last;
+            let mut prev = Counters::default();
             loop {
                 let done = tokio::select! {biased;_=cancel.cancelled()=>true,_=tick.tick()=>false};
                 let rtt = timing.publish_rtt();
+                let now = Instant::now();
+                let elapsed = now.duration_since(sampled).as_secs_f64();
+                if elapsed >= 0.5 {
+                    let fresh = timing
+                        .published_rtt_at()
+                        .is_some_and(|at| at.elapsed() < Duration::from_secs(5));
+                    let mut state = timing.0.lock().unwrap_or_else(|e| e.into_inner());
+                    state.lines = state.sent.lines(prev, elapsed, rtt.filter(|_| fresh));
+                    sampled = now;
+                    prev = state.sent;
+                }
                 if done || last.elapsed() >= Duration::from_secs(10) {
                     let (counts, video) = {
                         let state = timing.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -171,6 +228,7 @@ impl RtcpTiming {
                     tracing::info!(
                         rr=counts.rr,xr=counts.xr,twcc=counts.twcc,statuses=counts.statuses,
                         bytes=counts.bytes,failures=counts.failures,
+                        audio_payload_bytes=counts.audio,video_payload_bytes=counts.video,rtcp_rx_bytes=counts.rtcp_rx,
                         rtcp_rtt_ms=?rtt.map(|r|r.as_millis()),
                         rtt_age_ms=?timing.published_rtt_at().map(|t|t.elapsed().as_millis()),
                         rr_sequence=?loss.map(|r|r.highest_sequence),rr_lost=?loss.map(|r|r.lost_packets),
@@ -486,6 +544,14 @@ impl RTCPReader for TimingReader {
     ) -> Result<(Vec<RtcpPacket>, Attributes), Error> {
         let (packets, attributes) = self.inner.read(buf, attributes).await?;
         let now = Instant::now();
+        // Count each incoming RTCP block once, before recursive XR/compound processing.
+        let size = packets.iter().map(|p| p.marshal_size() as u64).sum::<u64>();
+        self.timing
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sent
+            .rtcp_rx += size;
         for packet in &packets {
             self.timing.observe(packet.as_ref(), now);
             if let Some(sr) = packet.as_any().downcast_ref::<SenderReport>()

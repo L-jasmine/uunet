@@ -68,6 +68,12 @@ Keys inside the TUI are shown at the bottom of each page:
 - **Host page** — manage the dial whitelist (targets this machine may be
   asked to connect to)
 
+### Media feedback and live screen controls
+
+`./target/release/uunet --media-feedback` enables feedback and diagnostics without automatically requesting capture. TWCC can stay at zero without incoming media. Choose this or one of the two screen modes below. Normal startup does not enable these controls.
+
+In all three modes press `r` after manual connection to see audio/video RTP payload rates, incoming RTCP, outgoing TWCC/XR/RR rates and measured media RTT. Press `v` to request real screen capture or stop it on the existing mapping. Use only with permission. Manual capture continues until toggled off, disconnected or closed. Stopping video does not necessarily stop audio. A failed stop or video after the grace period closes the session. Automatic reconnects do not enable these controls.
+
 ### Optional screen tests
 
 Both modes attempt `CaptureSetting` auto quality within verified account limits, without changing monitor resolution or DPI. Every 30 seconds from STREAMER open, active capture with new identifiable video packets sends `connection_period_stats_event` with per-track packet totals and sequence-based loss estimates. Decoded and rendered frame counts are zero. The send count is local, not a peer ACK. The 20-second test usually ends before the first report.
