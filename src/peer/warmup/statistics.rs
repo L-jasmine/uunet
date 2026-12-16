@@ -92,7 +92,7 @@ impl Stats {
                 continue;
             }
             let lost = t.previous_loss + t.sequence.lost;
-            tracing::info!(
+            tracing::debug!(
                 index,
                 packets = t.received,
                 lost,
@@ -114,7 +114,7 @@ impl Stats {
         let stats = self.clone();
         channel.on_open(Box::new(move || {
             Box::pin(async move {
-                tracing::info!("screen STREAMER open; reporting interval 30s");
+                tracing::debug!("screen STREAMER open; reporting interval 30s");
                 let mut timer = tokio::time::interval_at(Instant::now() + PERIOD, PERIOD);
                 timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
@@ -125,7 +125,7 @@ impl Stats {
                     }
                     let Some(event) = stats.event() else {
                         if stats.enabled.load(Ordering::Acquire) {
-                            tracing::info!(
+                            tracing::debug!(
                                 "STREAMER skipped: no new primary video packets on known tracks"
                             );
                         }
@@ -136,7 +136,7 @@ impl Stats {
                     {
                         Ok(Ok(bytes)) => {
                             stats.sent.fetch_add(1, Ordering::Relaxed);
-                            tracing::info!(bytes, "sent connection_period_stats_event");
+                            tracing::debug!(bytes, "sent connection_period_stats_event");
                         }
                         _ => tracing::warn!("STREAMER statistics send failed or timed out"),
                     }

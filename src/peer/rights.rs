@@ -127,7 +127,7 @@ impl SyncClient {
             .send_text_bytes(&bytes.into())
             .await
             .context("TEXT 发送失败")?;
-        tracing::info!(request_id = id, "entitlement synchronization sent");
+        tracing::debug!(request_id = id, "entitlement synchronization sent");
         let code = reply.await?;
         ensure!(code == 0, "对端拒绝权益同步 ({code})");
         tracing::info!(request_id = id, "entitlement synchronization acknowledged");
@@ -183,7 +183,7 @@ impl SyncClient {
                 match client.query_rights().await {
                     Ok(table) => {
                         let table = Arc::new(table);
-                        tracing::info!(international=?table.enabled("international_connect"),relay=?table.enabled("relay_connection"),"mapping rights refreshed and verified");
+                        tracing::debug!(international=?table.enabled("international_connect"),relay=?table.enabled("relay_connection"),"mapping rights refreshed and verified");
                         handle.update_rights(table.clone());
                         rights = Some(table);
                         break;

@@ -189,7 +189,7 @@ impl Metrics {
         if changed || ack_transition || now.duration_since(self.last_log) >= Duration::from_secs(10)
         {
             let interval = now.duration_since(self.last_log).as_secs_f64();
-            tracing::info!(%route,%rtt,%quality,%rates,%ack,ack_transition,write_max_ms=self.max_write.as_millis() as u64,pending,
+            tracing::debug!(%route,%rtt,%quality,%rates,%ack,ack_transition,write_max_ms=self.max_write.as_millis() as u64,pending,
                 up_bytes=self.window_up,down_bytes=self.window_down,
                 sampled_connections_max=self.window_connections,peak_down_kib_s=self.window_peak/1024.0,
                 up_kib_s=self.window_up as f64/interval/1024.0,down_kib_s=self.window_down as f64/interval/1024.0,"mapping sample");

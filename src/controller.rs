@@ -122,28 +122,15 @@ fn cancels() -> &'static Mutex<HashMap<String, CancellationToken>> {
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-static SCREEN_WARMUP: OnceLock<ScreenMode> = OnceLock::new();
+static SCREEN_WARMUP: OnceLock<()> = OnceLock::new();
 
-#[derive(Clone, Copy, PartialEq)]
-enum ScreenMode {
-    Feedback,
-    Timed,
-    Continuous,
+pub(crate) fn enable_screen_warmup() {
+    let _ = SCREEN_WARMUP.set(());
+    tracing::info!("20s screen warmup enabled for manual connections");
 }
 
-pub(crate) fn enable_screen_warmup(continuous: bool, feedback_only: bool) {
-    let _ = SCREEN_WARMUP.set(if feedback_only {
-        ScreenMode::Feedback
-    } else if continuous {
-        ScreenMode::Continuous
-    } else {
-        ScreenMode::Timed
-    });
-    tracing::info!(
-        continuous,
-        feedback_only,
-        "media feedback enabled for manual mapping connections only"
-    );
+pub(crate) fn screen_warmup_enabled() -> bool {
+    SCREEN_WARMUP.get().is_some()
 }
 
 /// Give live sessions a chance to send the stop request before Tokio exits.
@@ -192,7 +179,7 @@ pub fn connect(device_id: &str, mode: Mode) -> Result<()> {
                 },
             );
             // Never reactivate capture on an unattended reconnect.
-            let warmup = SCREEN_WARMUP.get().copied().filter(|_| attempt == 0);
+            let warmup = attempt == 0 && screen_warmup_enabled();
             let outcome = run_session(&device, cancel.clone(), &mut plan, warmup).await;
 
             // 用户主动断开,或会话无错结束:不重试。
@@ -291,7 +278,7 @@ async fn run_session(
     device_id: &str,
     cancel: CancellationToken,
     plan: &mut preference::Plan,
-    warmup: Option<ScreenMode>,
+    warmup: bool,
 ) -> Result<()> {
     let stored = match session::load() {
         Ok(Some(stored)) => stored,
@@ -409,7 +396,7 @@ async fn run_session(
     let (peer, mut candidates) = ControllerPeer::new(
         servers,
         info.force_relay || mode.requires_relay(),
-        warmup.is_some(),
+        warmup,
         session_cancel.clone(),
     )
     .await?;
@@ -450,7 +437,7 @@ async fn run_session(
     let supported = version
         .as_ref()
         .is_some_and(|(platform, v)| crate::peer::rights::supported(*platform, v));
-    tracing::info!(supported,platform=?version.as_ref().map(|v|v.0),"mapping entitlement sync compatibility");
+    tracing::debug!(supported,platform=?version.as_ref().map(|v|v.0),"mapping entitlement sync compatibility");
     let (tx, first) = tokio::sync::oneshot::channel();
     let capture_limits = rights.as_ref().and_then(|r| r.capture_limits());
     let sync = peer.rights.clone();
@@ -471,12 +458,12 @@ async fn run_session(
         _=tokio::time::timeout(std::time::Duration::from_secs(2),first)=>{},
     }
     if let Some(screen) = &peer.warmup
-        && warmup != Some(ScreenMode::Feedback)
+        && !screen.no_display()
     {
         set_status(
             device_id,
             MappingStatus {
-                state: "屏幕预热：等待远端显示器和轨道确认…".into(),
+                state: "正在确认远端屏幕…".into(),
                 ..Default::default()
             },
         );
@@ -490,7 +477,7 @@ async fn run_session(
                 let _=peer.close().await;
                 return result.and(Err(anyhow!("预热期间信令已断开")));
             },
-            result=screen.start(warmup == Some(ScreenMode::Continuous),capture_limits)=>result,
+            result=screen.start(capture_limits)=>result,
         };
         if let Err(error) = result {
             tracing::warn!(%error,"screen warmup skipped; using mapping only");
@@ -500,7 +487,7 @@ async fn run_session(
             }
         }
     }
-    tracing::info!(target = %device_id, "controller forwarding ready");
+    tracing::info!(warmup, "controller forwarding ready");
     plan.fallback = false;
     if !fallback {
         plan.remember(device_id, mode);
@@ -527,32 +514,7 @@ async fn run_session(
     };
     let outcome = loop {
         if let Some(screen) = &peer.warmup {
-            handle.update_media(screen.is_active(), screen.diagnostics());
-            if let Some(enable) = handle.take_screen_request() {
-                tracing::info!(enable, "manual screen toggle on existing mapping");
-                let change = async {
-                    if enable {
-                        screen.start(true, handle.capture_limits()).await
-                    } else {
-                        screen.stop().await
-                    }
-                };
-                let result = tokio::select! {
-                    biased;
-                    _=session_cancel.cancelled()=>break if cancel.is_cancelled(){Ok(())}else{Err(anyhow!("切换屏幕时连接已结束"))},
-                    result=&mut alive=>break result,
-                    result=change=>result,
-                };
-                if let Err(error) = result {
-                    tracing::warn!(%error,enable,"manual screen toggle failed");
-                    if !enable || screen.stop().await.is_err() {
-                        break Err(NonRetryable(anyhow!("屏幕停止请求失败，已断开会话")).into());
-                    }
-                    handle.finish_screen(false, Some(error.to_string()));
-                } else {
-                    handle.finish_screen(screen.is_active(), None);
-                }
-            }
+            handle.update_media(screen.diagnostics());
         }
         let deadline = peer.warmup.as_ref().and_then(|screen| screen.deadline());
         let warmup_status = peer

@@ -132,15 +132,7 @@ pub fn PortMap(props: &mut PortMapProps, mut hooks: Hooks) -> impl Into<AnyEleme
                 KeyCode::Tab => layers_open.set(!layers_open.get()),
                 KeyCode::Esc if layers_open.get() => layers_open.set(false),
                 KeyCode::Esc | KeyCode::Char('r') => network_open.set(false),
-                _ if layers_open.get() => {}
-                KeyCode::Char('v') => {
-                    let result = controller::mapping_status(&device_id_for_form)
-                        .network
-                        .ok_or_else(|| anyhow::anyhow!("请先连接设备"))
-                        .and_then(|h| h.request_screen());
-                    network_error.set(result.err().map(|e| e.to_string()).unwrap_or_default());
-                }
-                KeyCode::Char('a') => {
+                KeyCode::Char('a') if layers_open.get() => {
                     if let Some(handle) = controller::mapping_status(&device_id_for_form).network {
                         handle.cycle_ack();
                         network_error.set(String::new());
@@ -148,6 +140,7 @@ pub fn PortMap(props: &mut PortMapProps, mut hooks: Hooks) -> impl Into<AnyEleme
                         network_error.set("请先连接设备，再切换 ACK 模式".into());
                     }
                 }
+                _ if layers_open.get() => {}
                 KeyCode::Char('c') => {
                     controller::disconnect(&device_id_for_form);
                     network_error.set(String::new());
@@ -278,7 +271,13 @@ pub fn PortMap(props: &mut PortMapProps, mut hooks: Hooks) -> impl Into<AnyEleme
     );
     let form_error_text = form_error.read().clone();
     let show_form = form_open.get();
-    let session_text = session_status.read().clone();
+    let running = controller::is_running(&device_id);
+    let mut session_text = session_status.read().clone();
+    if !running && controller::screen_warmup_enabled() {
+        session_text.push_str(
+            "\n连接有屏设备将采集屏幕 20 秒，音频可能持续至断开 · --no-screen-warmup 关闭",
+        );
+    }
     let show_network = network_open.get();
     let show_layers = layers_open.get();
     let panel = NetworkWidget {
@@ -287,7 +286,6 @@ pub fn PortMap(props: &mut PortMapProps, mut hooks: Hooks) -> impl Into<AnyEleme
         index: network_index.get(),
         error: network_error.read().clone(),
     };
-    let running = controller::is_running(&device_id);
     let confirm_rule = confirm_id
         .get()
         .and_then(|id| rules_value.iter().find(|r| r.id == id))
@@ -356,9 +354,9 @@ pub fn PortMap(props: &mut PortMapProps, mut hooks: Hooks) -> impl Into<AnyEleme
         element!(View(height: Constraint::Length(1)) {
             if show_network {
                 if show_layers {
-                    widget(Paragraph::new(" Tab / Esc 返回线路选择".cyan()))
+                    widget(Paragraph::new(" a 切换本次 ACK 策略   Tab / Esc 返回线路选择".cyan()))
                 } else {
-                    widget(Paragraph::new(" a 切换ACK  ↑/↓ 线路  Enter 确认  c 断开  Tab 诊断  Esc 返回".cyan()))
+                    widget(Paragraph::new(" ↑/↓ 线路  Enter 确认  c 断开  Tab 诊断  Esc 返回".cyan()))
                 }
             } else {
                 widget(HelpWidget)
@@ -736,48 +734,48 @@ impl Widget for NetworkWidget {
     fn render(self, area: Rect, buf: &mut ratatui_kit::ratatui::buffer::Buffer) {
         let view = self.view;
         let mut lines = Vec::new();
-        if let Some(media) = view.media {
-            let action = if view.screen_pending {
-                "切换中…"
-            } else if view.screen_active {
-                "已请求采集 · v 停止屏幕"
-            } else {
-                "未请求采集 · v 开启真实屏幕采集（持续）"
-            };
-            lines.push(Line::from(format!(" 媒体反馈 · {action}")).cyan());
-            if let Some(error) = view.screen_error {
-                lines.push(Line::from(format!(" {error}")).yellow());
-            }
-            lines.extend(media.into_iter().map(|s| Line::from(format!(" {s}"))));
-        }
         if self.layers {
-            let layers: Vec<Line> = if view.layers.is_empty() {
-                vec![Line::from(" 请先连接设备，等待采样")]
-            } else {
+            if view.layers.is_empty() {
+                lines.push(Line::from(" 请先连接设备，等待采样"));
+            }
+            lines.extend(
                 view.layers
                     .into_iter()
-                    .map(|line| Line::from(format!(" {line}")))
-                    .collect()
-            };
-            lines.extend(layers);
+                    .take(6)
+                    .map(|row| Line::from(format!(" {row}"))),
+            );
+            if !view.policy.is_empty() {
+                use webrtc::sctp::association::AckMode;
+                let label = match view.ack {
+                    AckMode::Normal => "默认 50ms",
+                    AckMode::Fast => "快速 10ms",
+                    AckMode::NoDelay => "立即确认",
+                };
+                let status = if view.ack_pending {
+                    "切换中…"
+                } else {
+                    "a 切换 · 仅本次会话"
+                };
+                lines.push(Line::from(format!(" SCTP ACK：{label}  {status}")).green());
+            }
+            for row in [view.timers, view.queues, view.receiver, view.sctp] {
+                if !row.is_empty() {
+                    lines.push(Line::from(format!(" {row}")));
+                }
+            }
+            if !view.media.is_empty() {
+                lines.push(Line::from(" 媒体反馈").cyan().bold());
+                lines.extend(view.media.into_iter().map(|s| Line::from(format!(" {s}"))));
+            }
+            for row in [view.options, view.endpoints, view.reports] {
+                if !row.is_empty() {
+                    lines.push(Line::from(format!(" {row}")).dark_gray());
+                }
+            }
             Paragraph::new(lines)
-                .block(Block::bordered().title(" 接收分层诊断 · 主控视角 "))
+                .block(Block::bordered().title(" 传输诊断 · 接收端 "))
                 .render(area, buf);
             return;
-        }
-        if !view.policy.is_empty() {
-            use webrtc::sctp::association::AckMode;
-            let label = match view.ack {
-                AckMode::Normal => "默认 50ms",
-                AckMode::Fast => "快速 10ms",
-                AckMode::NoDelay => "立即确认",
-            };
-            let status = if view.ack_pending {
-                "切换中…"
-            } else {
-                "a 切换 · 仅本次会话"
-            };
-            lines.push(Line::from(format!(" SCTP ACK：{label}  {status}")).green());
         }
         for (i, mode) in Mode::ALL.iter().enumerate() {
             let label = match mode {
@@ -801,18 +799,13 @@ impl Widget for NetworkWidget {
             view.notice
         };
         lines.push(Line::from(format!(" {notice}")).yellow());
-        for row in [
-            view.route,
-            view.options,
-            view.endpoints,
-            view.quality,
-            view.rates,
-            view.timers,
-            view.queues,
-            view.receiver,
-            view.sctp,
-            format!("权益同步：{}  {}", view.entitlement_sync, view.reports),
-        ] {
+        if !view.route.is_empty() {
+            lines.push(Line::from(format!(" 当前线路  {}", view.route)).green());
+        }
+        if !view.entitlement_sync.is_empty() {
+            lines.push(Line::from(format!(" 权益同步  {}", view.entitlement_sync)));
+        }
+        for row in [view.rates, view.quality] {
             if !row.is_empty() {
                 lines.push(Line::from(format!(" {row}")));
             }
@@ -869,7 +862,7 @@ mod tests {
         assert!(row(4).contains("UDP"));
         assert!(row(5).contains("> TLS"));
         assert!(row(7).contains("TURN/UDP"));
-        assert!(row(8).contains("TURNS 1"));
+        assert!(!row(8).contains("TURNS 1"));
     }
 
     #[test]

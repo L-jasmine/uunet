@@ -242,7 +242,7 @@ impl SignalSession {
         kind: u8,
         restart: bool,
     ) -> Result<()> {
-        tracing::info!(restart, network_type = kind, "mapping SOAC offer");
+        tracing::debug!(restart, network_type = kind, "mapping SOAC offer");
         let attachment = wire::gzip_sdp(offer)?;
         let payload = serde_json::json!({
             "client_id": info.client_id,
@@ -270,7 +270,7 @@ impl SignalSession {
             webrtc::ice_transport::ice_candidate::RTCIceCandidateInit,
         >,
     ) -> Result<()> {
-        tracing::info!("controller offer sent; exchanging ICE");
+        tracing::debug!("controller offer sent; exchanging ICE");
         // Don't put packets back into next_packet's queue until negotiation ends.
         let mut settings = VecDeque::new();
         let result = timeout(WEBRTC_CONNECT_TIMEOUT, async {
@@ -315,7 +315,7 @@ impl SignalSession {
                                         tracing::warn!(%error, restart_ice, "remote answer rejected");
                                         continue;
                                     }
-                                    tracing::info!("controller installed remote answer");
+                                    tracing::debug!("controller installed remote answer");
                                 }
                                 Some(negotiation::RemoteSoac::Candidate(candidate)) =>
                                 {
@@ -469,7 +469,7 @@ impl SignalSession {
                                     }
                                     Some("device_capability") => {
                                         if let Ok(caps)=serde_json::from_value::<crate::capability::DeviceCapability>(data["device_capability"].clone()) && caps.ice_id==info.ice_id {
-                                            w.capability(caps.display_info.first().map(|d| d.id));
+                                            w.capability(caps.display_info.iter().any(|d| d.id>=0));
                                         }
                                     }
                                     _=>{}

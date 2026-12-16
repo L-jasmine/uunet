@@ -328,21 +328,11 @@ fn disabled_automatic_policy_ignores_notifications() {
 }
 
 #[test]
-fn media_controls_require_opt_in_and_ignore_stale_stops() {
+fn media_diagnostics_are_session_local() {
     let handle = Handle::default();
-    assert!(handle.request_screen().is_err());
-    handle.update_media(false, vec![]);
-    handle.request_screen().unwrap();
-    assert!(handle.request_screen().is_err());
-    assert_eq!(handle.take_screen_request(), Some(true));
-    handle.finish_screen(true, None);
-    handle.request_screen().unwrap();
-    handle.update_media(false, vec![]);
-    assert_eq!(handle.take_screen_request(), None);
-    assert!(!handle.snapshot().screen_pending);
-    handle.update_media(true, vec![]);
-    handle.request_screen().unwrap();
-    assert_eq!(handle.take_screen_request(), Some(false));
+    handle.update_media(vec!["RTP".into()]);
+    assert_eq!(handle.snapshot().media, ["RTP"]);
+    assert!(Handle::default().snapshot().media.is_empty());
 }
 
 #[test]

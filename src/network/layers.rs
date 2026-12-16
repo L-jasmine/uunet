@@ -9,7 +9,6 @@ pub(super) struct Layers {
     previous: Option<(u64, u64, u64)>,
     last_log: Option<Instant>,
     active_until: Option<Instant>,
-    unmatched: [u64; 4],
 }
 
 fn age(value: Option<u64>) -> String {
@@ -49,16 +48,8 @@ impl Layers {
         let elapsed = self.since.replace(now).map(|t| now.duration_since(t));
         let counters = (d.data_payload_bytes, d.received_data, d.sent_sacks);
         let previous = self.previous.replace(counters);
-        for (sum, n) in self.unmatched.iter_mut().zip([
-            ice.unmatched_c0_cf,
-            plain.unmatched_c0_cf,
-            ice.unmatched_pck2,
-            plain.unmatched_pck2,
-        ]) {
-            *sum += n;
-        }
         if ice.unmatched + plain.unmatched + ice.dropped + plain.dropped > 0 {
-            tracing::info!(
+            tracing::debug!(
                 ice_unmatched = ice.unmatched,
                 ice_c0_cf = ice.unmatched_c0_cf,
                 ice_pck2 = ice.unmatched_pck2,
@@ -92,7 +83,7 @@ impl Layers {
                 .last_log
                 .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(10))
         {
-            tracing::info!(ack=%d.ack_mode,elapsed_ms=elapsed.as_millis() as u64,ice_bytes=ice.bytes,ice_gap=ice.gap_ms,ice_age=?ice.age_ms,
+            tracing::debug!(ack=%d.ack_mode,elapsed_ms=elapsed.as_millis() as u64,ice_bytes=ice.bytes,ice_gap=ice.gap_ms,ice_age=?ice.age_ms,
                 dtls_bytes=plain.bytes,dtls_gap=plain.gap_ms,dtls_age=?plain.age_ms,
                 data_bytes=payload,chunks,data_gap=d.max_data_gap_ms,data_age=?d.last_data_age_ms,sacks_sent=sent,
                 reassembly=?d.reassembly, file_bytes=file.bytes,file_count=file.count,file_gap=file.gap_ms,file_age=?file.age_ms,file_sizes=?file.sizes,
@@ -103,7 +94,6 @@ impl Layers {
             || "重组队列忙，未采样".into(),
             |(total, waiting)| format!("重组队列 {total} B  其中暂不可读 {waiting} B"),
         );
-        let [ic, dc, ik, dk] = self.unmatched;
         vec![
             row("ICE", ice, seconds),
             row("DTLS", plain, seconds),
@@ -128,13 +118,6 @@ impl Layers {
                 age(frame.age_ms)
             ),
             format!("{queue}  发出 SACK {sent}"),
-            "大小分布：≤4K / <64K / =64K / 64K+1~128B / 更大".into(),
-            format!("FILE {:?}  映射 {:?}", file.sizes, frame.sizes),
-            format!("未匹配累计 ICE/解密后：192–207 {ic}/{dc}  PCK2 {ik}/{dk}"),
-            format!(
-                "缓冲丢弃 ICE/解密后：{}/{}  采样 {:.1}s（间隔含空闲）",
-                ice.dropped, plain.dropped, seconds
-            ),
         ]
     }
 }

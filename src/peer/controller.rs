@@ -145,7 +145,7 @@ impl ControllerPeer {
         let state_cancel = cancel.clone();
         connection.on_peer_connection_state_change(Box::new(move |state| {
             use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
-            tracing::info!(?state, "controller peer connection state changed");
+            tracing::debug!(?state, "controller peer connection state changed");
             if let Some(tx) = &feedback {
                 use crate::rtc::negotiation::{
                     UU_LOCAL_SEND_START_BPS, uu_transport_feedback_interval,
@@ -166,7 +166,7 @@ impl ControllerPeer {
                             true
                         }
                     });
-                    tracing::info!(interval_ms = interval.as_millis(), "TWCC feedback interval");
+                    tracing::debug!(interval_ms = interval.as_millis(), "TWCC feedback interval");
                 }
             }
             state_connected.store(
@@ -417,7 +417,7 @@ impl ControllerPeer {
     /// 生成本地 offer(官方 m-line 形状,固定不带 mix-kcp:CONTROL 走纯 SCTP)。
     pub(crate) async fn offer(&self) -> Result<String> {
         let sdp = self.core.offer(false, "audio_0", None).await?;
-        tracing::info!(sdp_bytes = sdp.len(), "controller created offer");
+        tracing::debug!(sdp_bytes = sdp.len(), "controller created offer");
         Ok(sdp)
     }
 

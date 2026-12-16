@@ -113,7 +113,7 @@ fn capture(id: i32, active: bool, base: i64) -> Vec<u8> {
 struct Negotiated {
     screen: Option<i32>,
     sources_received: bool,
-    capability: Option<i32>,
+    no_display: bool,
     supported: bool,
     tracks: Vec<i32>,
     codec: Option<i32>,
@@ -123,11 +123,15 @@ struct Negotiated {
     result: Option<i32>,
 }
 impl Negotiated {
+    fn no_display(&self) -> bool {
+        self.no_display || (self.sources_received && self.screen.is_none())
+    }
     fn selection(&self) -> Option<i32> {
-        if self.sources_received {
-            self.screen
+        // Static display capabilities alone cannot establish that a live source exists.
+        if self.no_display || !self.sources_received {
+            None
         } else {
-            self.capability
+            self.screen
         }
     }
     fn observe(&mut self, data: &[u8]) {
@@ -139,7 +143,7 @@ impl Negotiated {
                 if let Ok(sources) = Sources::decode(bytes.as_slice()) {
                     self.sources_received = true;
                     self.screen = sources.selected();
-                    tracing::info!(
+                    tracing::debug!(
                         count = sources.screens.len(),
                         "screen warmup: screen list received"
                     );
@@ -176,7 +180,7 @@ pub(crate) struct Warmup {
     state: Arc<Mutex<Negotiated>>,
     packets: Arc<AtomicU64>,
     stats: Arc<statistics::Stats>,
-    active: Mutex<Option<(i32, Option<Instant>)>>,
+    active: Mutex<Option<(i32, Instant)>>,
     timing: super::rtcp_timing::RtcpTiming,
     stop_guard: Arc<Mutex<Option<Instant>>>,
 }
@@ -202,7 +206,7 @@ impl Warmup {
         pc.on_track(Box::new(move |track, receiver,_| {
             let video=track.kind()==RTPCodecType::Video;
             let index=track.id().strip_prefix("video_").and_then(|v|v.parse::<i32>().ok()).filter(|v|(0..5).contains(v));
-            if video {timing.select_video(track.ssrc());tracing::info!(?index,codec=%track.codec().capability.mime_type,"screen RTP track");}
+            if video {timing.select_video(track.ssrc());tracing::debug!(?index,codec=%track.codec().capability.mime_type,"screen RTP track");}
             let feedback=timing.clone();
             let metrics=incoming.clone();
             let count=counter.clone();
@@ -253,8 +257,11 @@ impl Warmup {
     pub fn observe(&self, data: &[u8]) {
         self.state.lock().unwrap().observe(data);
     }
-    pub fn capability(&self, id: Option<i32>) {
-        self.state.lock().unwrap().capability = id.filter(|id| *id >= 0);
+    pub fn capability(&self, has_display: bool) {
+        self.state.lock().unwrap().no_display = !has_display;
+    }
+    pub fn no_display(&self) -> bool {
+        self.state.lock().unwrap().no_display()
     }
     pub fn answer(&self, answer: &RTCSessionDescription) {
         let Ok(desc) = answer.unmarshal() else { return };
@@ -311,12 +318,15 @@ impl Warmup {
         .context("TEXT 发送超时")??;
         Ok(())
     }
-    pub async fn start(&self, continuous: bool, limits: Option<(i32, i32)>) -> Result<()> {
+    pub async fn start(&self, limits: Option<(i32, i32)>) -> Result<()> {
         ensure!(!self.is_active(), "屏幕采集已启动");
-        let (screen, ids, base) = timeout(Duration::from_secs(3), async {
+        let ready = timeout(Duration::from_secs(3), async {
             loop {
                 {
                     let mut state = self.state.lock().unwrap();
+                    if state.no_display() {
+                        break None;
+                    }
                     if let Some(screen) = state.selection()
                         && state.supported
                         && !state.tracks.is_empty()
@@ -325,14 +335,20 @@ impl Warmup {
                         state.base += 4;
                         state.result = None;
                         state.registering = true;
-                        break (screen, state.tracks.clone(), state.base);
+                        break Some((screen, state.tracks.clone(), state.base));
                     }
                 }
                 sleep(Duration::from_millis(50)).await;
             }
         })
-        .await
-        .context("未确认屏幕、采集能力、视频轨道或 TEXT 通道")?;
+        .await;
+        let Ok(Some((screen, ids, base))) = ready else {
+            tracing::debug!("screen warmup skipped: no confirmed live display or media support");
+            return Ok(());
+        };
+        // A host can start RTP before the explicit start action. Cover registration,
+        // settings timeouts and cancellation with the same bounded stop request.
+        *self.active.lock().unwrap() = Some((screen, Instant::now() + WINDOW));
         self.send(registration(ids.clone(), base)).await?;
         let code = timeout(Duration::from_secs(5), async {
             loop {
@@ -345,6 +361,10 @@ impl Warmup {
         .await
         .context("视频轨道注册未确认")?;
         ensure!(code == 0, "视频轨道注册被拒绝 ({code})");
+        ensure!(
+            self.state.lock().unwrap().selection() == Some(screen),
+            "显示器已改变"
+        );
         if let Err(error) = self.configure(limits, base).await {
             self.state.lock().unwrap().settings.take();
             tracing::warn!(%error,"CaptureSetting unconfirmed; continuing with remote settings");
@@ -356,14 +376,9 @@ impl Warmup {
                 "显示器已改变"
             );
         }
-        // Arm before submission: cancellation or a send timeout may race admission.
-        let deadline = (!continuous).then(|| Instant::now() + WINDOW);
-        *self.active.lock().unwrap() = Some((screen, deadline));
-        *self.stop_guard.lock().unwrap() = None;
-        self.packets.store(0, Ordering::Relaxed);
         self.send(capture(screen, true, base)).await?;
         self.stats.enable(true);
-        tracing::info!(continuous, "screen warmup: start submitted, discard only");
+        tracing::info!("screen warmup: start submitted, discard only");
         Ok(())
     }
     pub fn is_active(&self) -> bool {
@@ -373,25 +388,11 @@ impl Warmup {
         self.timing.diagnostics()
     }
     pub fn deadline(&self) -> Option<Instant> {
-        self.active
-            .lock()
-            .unwrap()
-            .and_then(|(_, deadline)| deadline)
+        self.active.lock().unwrap().map(|(_, deadline)| deadline)
     }
     pub fn status(&self) -> String {
         let Some((_, deadline)) = *self.active.lock().unwrap() else {
             return String::new();
-        };
-        let Some(deadline) = deadline else {
-            let packets = self.packets.load(Ordering::Relaxed);
-            return if packets == 0 {
-                "持续采集：等待视频 ".into()
-            } else {
-                format!(
-                    "持续采集：已丢弃 {packets} 包 上报{}次 ",
-                    self.stats.sent.load(Ordering::Relaxed)
-                )
-            };
         };
         let seconds = deadline
             .saturating_duration_since(Instant::now())
@@ -415,7 +416,6 @@ impl Warmup {
                 packets = self.packets.load(Ordering::Relaxed),
                 "screen warmup: stop submitted"
             );
-            // Clear this deadline on restart; a stale timer must never kill a new capture.
             *self.stop_guard.lock().unwrap() = Some(Instant::now() + Duration::from_secs(3));
         }
         Ok(())

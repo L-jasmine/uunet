@@ -68,21 +68,13 @@ Keys inside the TUI are shown at the bottom of each page:
 - **Host page** — manage the dial whitelist (targets this machine may be
   asked to connect to)
 
-### Media feedback and live screen controls
+### Default 20-second warmup on peers with a screen
 
-`./target/release/uunet --media-feedback` enables feedback and diagnostics without automatically requesting capture. TWCC can stay at zero without incoming media. Choose this or one of the two screen modes below. Normal startup does not enable these controls.
+Use `./target/release/uunet --no-screen-warmup` for data-only forwarding. Warmup uses extra bandwidth and does not guarantee a speedup. Headless peers skip it immediately; missing, conflicting or timed-out screen information also skips warmup.
 
-In all three modes press `r` after manual connection to see audio/video RTP payload rates, incoming RTCP, outgoing TWCC/XR/RR rates and measured media RTT. Press `v` to request real screen capture or stop it on the existing mapping. Use only with permission. Manual capture continues until toggled off, disconnected or closed. Stopping video does not necessarily stop audio. A failed stop or video after the grace period closes the session. Automatic reconnects do not enable these controls.
+Use only with permission. By default, a manual connection requests **real screen capture** only when the remote peer reports a usable live screen and supports capture, and discards media without decoding, displaying or saving it. Automatic retries do not repeat warmup. The 20-second timer starts at track registration because media can arrive during setup. The controller requests video stop at expiry and closes the session if it cannot send stop or video continues after a short grace period. **Audio may continue until disconnect.** Press `r` then `Tab` to inspect media rates. If no compatible screen is available, mapping proceeds without warmup.
 
-### Optional screen tests
-
-Both modes attempt `CaptureSetting` auto quality within verified account limits, without changing monitor resolution or DPI. Every 30 seconds from STREAMER open, active capture with new identifiable video packets sends `connection_period_stats_event` with per-track packet totals and sequence-based loss estimates. Decoded and rendered frame counts are zero. The send count is local, not a peer ACK. The 20-second test usually ends before the first report.
-
-`./target/release/uunet --screen-keepalive` keeps real screen capture active for the manual mapping session instead of using a timer. It discards media without decoding, opening a window or saving it. Disconnect the mapping session or quit normally to request stop. Use only with permission. Automatic retries do not restart capture. Choose this or the timed mode below, not both.
-
-`./target/release/uunet --screen-warmup` opts in for each manual controller connection, not automatic retries. Use only on devices where you have permission to capture the screen. This requests **real screen capture** before starting TCP listeners on the same connection. Remote privacy indicators and permission checks still apply. The controller discards incoming media without decoding, displaying or saving it. The timer starts at the start request, not the first frame; after 20 seconds it requests capture stop, not monitor power-off. If setup is unavailable, mapping proceeds without capture. Failure to send stop or continued video after a short grace period closes the session. This experiment uses bandwidth and does not guarantee a speedup. Omit the option for normal operation.
-
-### Comparing routes
+### Routes and diagnostics
 
 For compatible peers (platform 1 ≥ 4.47.0, macOS ≥ 4.46.0), the controller sends verified account rights over TEXT after the PB handshake. Press `r` to check peer acknowledgement. Forwarding waits at most two seconds for this step; retries continue in the background. Active sessions poll for fresh verified snapshots at intervals of up to five minutes, sooner near expiry. This is not a push subscription. An acknowledgement does not imply a faster route.
 
@@ -94,9 +86,11 @@ Allow at least five seconds between requests. The panel shows the actual local r
 
 The mapping header shows the room's cross-border flag, ICE candidate types (`relay` on either side indicates a relay), ICE RTT, and aggregate TCP payload rates in B/s, KiB/s or MiB/s from the controller's perspective. Compare the same file, direction and target. Filter logs for `mapping selected transport`, `mapping sample`, `mapping SCTP` and `mapping handshake timeout`; do not share raw logs or session files.
 
-The `r` panel shows both relay protocols when known. Fingerprints identify relay candidate IPs within this process only, not physical servers. The idle baseline uses the minimum of the last 30 idle RTT samples after two quiet intervals, reset on route changes. Jitter smooths absolute successive RTT differences. Session averages include idle time; peaks use roughly one-second samples. Local write times include scheduling delays. SCTP receive credit is the last advertised window; chunks received above a TSN gap are not a packet loss rate.
+#### Advanced diagnostics
 
-**Experimental SCTP ACK comparison:** after connecting, press `r`, then `a` in network controls to cycle normal (up to 50 ms), fast (up to 10 ms), immediate and back to normal. This only changes local receive acknowledgements for the current association. It does not restart ICE or persist across connections. Immediate ACK may increase upstream traffic. Compare roughly 60 seconds per mode during the same continuous download. Filter logs for `mapping ACK policy applied` and `mapping layers`. Outside network controls `a` still adds a rule.
+Default logs in `~/.uunet/logs/` omit periodic samples. Add `--log-level warn,uunet=debug` to collect the detailed diagnostics described here. The `r` → `Tab` page shows both relay protocols when known. Fingerprints identify relay candidate IPs within this process only, not physical servers. The idle baseline uses the minimum of the last 30 idle RTT samples after two quiet intervals, reset on route changes. Jitter smooths absolute successive RTT differences. Session averages include idle time; peaks use roughly one-second samples. Local write times include scheduling delays. SCTP receive credit is the last advertised window; chunks received above a TSN gap are not a packet loss rate.
+
+**Experimental SCTP ACK comparison:** after connecting, press `r` → `Tab` → `a` to cycle normal (up to 50 ms), fast (up to 10 ms), immediate and back to normal. This only changes local receive acknowledgements for the current association. It does not restart ICE or persist across connections. Immediate ACK may increase upstream traffic. Compare roughly 60 seconds per mode during the same continuous download. Filter logs for `mapping ACK policy applied` and `mapping layers`. Outside network controls `a` still adds a rule.
 
 SCTP diagnostics show local SRTT, estimated RTO, the armed T3 interval including backoff (not a countdown), unacknowledged and queued payload bytes. DATA gaps include all channels and idle time and are not a loss measurement. The panel updates approximately every second; `mapping SCTP` logs summarize maximum completed gaps and sampled queue peaks over roughly ten seconds. Check both endpoints: UDP-only applies locally, not necessarily to the remote peer.
 

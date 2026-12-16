@@ -12,8 +12,11 @@ fn wrapped(payload: PbPayload) -> Vec<u8> {
 fn no_display_and_removed_monitors_cannot_start() {
     let mut state = Negotiated::default();
     assert_eq!(state.selection(), None);
-    state.capability = Some(36);
-    assert_eq!(state.selection(), Some(36));
+    assert!(!state.no_display());
+    state.no_display = true;
+    assert!(state.no_display());
+    state.no_display = false;
+    assert_eq!(state.selection(), None);
     let removed = Sources {
         screens: vec![Screen {
             id: -1,
@@ -38,6 +41,8 @@ fn no_display_and_removed_monitors_cannot_start() {
     };
     state.observe(&wrapped(PbPayload::Screens(sources.encode_to_vec())));
     assert_eq!(state.selection(), Some(36));
+    state.no_display = true;
+    assert_eq!(state.selection(), None);
     assert!(!state.supported);
 }
 
@@ -103,13 +108,20 @@ async fn controller_can_offer_receive_only_video_for_warmup() {
     assert_eq!(offer.matches("m=video ").count(), 5);
     assert!(offer.contains("m=application"));
     let warmup = peer.warmup.as_ref().unwrap();
+    warmup.capability(false);
+    tokio::time::timeout(Duration::from_millis(100), warmup.start(None))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!warmup.state.lock().unwrap().registering);
     assert!(warmup.deadline().is_none());
     assert!(warmup.status().is_empty());
-    *warmup.active.lock().unwrap() = Some((36, None));
-    assert!(warmup.deadline().is_none());
-    assert!(warmup.status().contains("持续采集"));
+    let deadline = Instant::now() + WINDOW;
+    *warmup.active.lock().unwrap() = Some((36, deadline));
+    assert_eq!(warmup.deadline(), Some(deadline));
+    assert!(warmup.status().contains("等待视频"));
     warmup.packets.store(123, Ordering::Relaxed);
-    assert!(warmup.status().contains("123 包"));
+    assert!(warmup.status().contains("丢弃中"));
     *warmup.active.lock().unwrap() = None;
     let answer=RTCSessionDescription::answer("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=msid:v video_0\r\na=ssrc:10 msid:v video_0\r\na=ssrc:20 msid:v video_2\r\nm=video 0 UDP/TLS/RTP/SAVPF 96\r\na=msid:v video_3\r\n".to_string()).unwrap();
     warmup.answer(&answer);

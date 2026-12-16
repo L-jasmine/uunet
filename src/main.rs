@@ -39,31 +39,38 @@ struct Cli {
     /// 登录成功后启动被控服务(在线 + 仅端口转发)
     #[arg(long)]
     host: bool,
-    /// 实验：手动连接时请求真实屏幕流 20 秒，仅接收丢弃，不显示或保存
-    #[arg(long)]
+    /// 仅转发数据，关闭手动连接有屏设备时默认的 20 秒真实屏幕预热（停屏后可能仍接收音频）
+    #[arg(long="no-screen-warmup",action=clap::ArgAction::SetFalse)]
     screen_warmup: bool,
-    /// 实验：持续接收并丢弃真实屏幕流，直到断开映射；不解码、显示或保存
-    #[arg(long, conflicts_with = "screen_warmup")]
-    screen_keepalive: bool,
-    /// 仅启用媒体反馈和诊断，默认不开屏；r 面板按 v 手动启停真实屏幕采集
-    #[arg(long, conflicts_with_all = ["screen_warmup", "screen_keepalive"])]
-    media_feedback: bool,
-    /// 日志过滤器,例如 info、debug 或 uunet_host=trace
+    /// 日志过滤器；排查传输问题时使用 --log-level warn,uunet=debug
     #[arg(long, global = true)]
     log_level: Option<String>,
+}
+
+#[test]
+fn screen_warmup_defaults_on_with_explicit_opt_out() {
+    assert!(Cli::try_parse_from(["uunet"]).unwrap().screen_warmup);
+    assert!(
+        !Cli::try_parse_from(["uunet", "--no-screen-warmup"])
+            .unwrap()
+            .screen_warmup
+    );
+    for flag in ["--screen-keepalive", "--media-feedback"] {
+        assert!(Cli::try_parse_from(["uunet", flag]).is_err());
+    }
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    init_tracing(cli.log_level.as_deref());
+    let _log_guard = init_tracing(cli.log_level.as_deref());
     // reqwest 用 rustls-no-provider,必须先装好加密提供者(ring)。
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("安装 rustls ring 加密提供者失败");
     backend::init(cli.mock);
-    if cli.screen_warmup || cli.screen_keepalive || cli.media_feedback {
-        controller::enable_screen_warmup(cli.screen_keepalive, cli.media_feedback);
+    if cli.screen_warmup && !cli.mock {
+        controller::enable_screen_warmup();
     }
     tracing::info!("uunet 启动:mock={} host={}", cli.mock, cli.host);
     if cli.host {
@@ -76,12 +83,13 @@ async fn main() -> Result<()> {
 
 /// 日志写 `~/.uunet/logs/uunet.log`(按天滚动),仿 vibegate 的
 /// ~/.vibegate/logs 模式;RUST_LOG / --log-level 照常过滤。
-fn init_tracing(filter: Option<&str>) {
+fn init_tracing(filter: Option<&str>) -> tracing_appender::non_blocking::WorkerGuard {
+    const DEFAULT: &str = "warn,uunet=info";
     use tracing_subscriber::EnvFilter;
     let filter = filter
         .map(str::to_owned)
         .or_else(|| std::env::var("RUST_LOG").ok())
-        .unwrap_or_else(|| "info".into());
+        .unwrap_or_else(|| DEFAULT.into());
     let dir = std::env::var("HOME")
         .map(|home| std::path::PathBuf::from(home).join(".uunet/logs"))
         .unwrap_or_else(|_| std::path::PathBuf::from("/tmp/uunet-logs"));
@@ -89,11 +97,10 @@ fn init_tracing(filter: Option<&str>) {
     let appender = tracing_appender::rolling::daily(dir, "uunet.log");
     // NonBlocking 的 worker guard 必须活到进程结束,否则日志丢失。
     let (writer, guard) = tracing_appender::non_blocking(appender);
-    static GUARD: std::sync::OnceLock<tracing_appender::non_blocking::WorkerGuard> =
-        std::sync::OnceLock::new();
-    let _ = GUARD.set(guard);
     let _ = tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_new(filter).unwrap_or_else(|_| EnvFilter::new("info")))
+        .with_ansi(false)
+        .with_env_filter(EnvFilter::try_new(filter).unwrap_or_else(|_| EnvFilter::new(DEFAULT)))
         .with_writer(writer)
         .try_init();
+    guard
 }

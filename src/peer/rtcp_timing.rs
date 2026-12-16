@@ -225,7 +225,7 @@ impl RtcpTiming {
                         (state.sent, state.selected_video)
                     };
                     let loss = video.and_then(|ssrc| timing.receive_loss_for(ssrc));
-                    tracing::info!(
+                    tracing::debug!(
                         rr=counts.rr,xr=counts.xr,twcc=counts.twcc,statuses=counts.statuses,
                         bytes=counts.bytes,failures=counts.failures,
                         audio_payload_bytes=counts.audio,video_payload_bytes=counts.video,rtcp_rx_bytes=counts.rtcp_rx,
